@@ -2,12 +2,12 @@
 """CLI entry point for the Amazon Order Enrichment Pipeline for Firefly III.
 
 Commands:
-    scrape   — Pull orders and transactions from Amazon
-    match    — Match Amazon transactions to Firefly III
-    classify — Classify items into spending categories
-    enrich   — Write enriched data to Firefly III (dry-run by default)
-    run      — Full pipeline: scrape -> match -> classify -> enrich
-    status   — Show database stats and last run info
+    scrape   Pull orders and transactions from Amazon
+    match    Match Amazon transactions to Firefly III
+    classify Classify items into spending categories
+    enrich   Write enriched data to Firefly III (dry-run by default)
+    run      Full pipeline: scrape -> match -> classify -> enrich
+    status   Show database stats and last run info
 """
 
 import json
@@ -45,12 +45,13 @@ def cli(verbose):
 @click.option("--time-filter", "-t", default=None,
               help="Time filter: 'last30', 'months-3', or 'year-YYYY'")
 @click.option("--full-details", is_flag=True, default=False,
-              help="Fetch full order details (slow — 1 request per order)")
+              help="Fetch full order details (slow, 1 request per order)")
 def scrape(year, time_filter, full_details):
     """Pull orders and transactions from Amazon."""
     from scraper import run_scraper
     results = run_scraper(year=year, time_filter=time_filter, full_details=full_details)
     _print_results("Scrape", results)
+    _fail_if(_scrape_failed(results), "Scrape")
 
 
 @cli.command()
@@ -84,6 +85,7 @@ def enrich(commit):
         click.echo("Running in DRY-RUN mode. Pass --commit to write changes.")
     results = run_writer(commit=commit)
     _print_results("Enrich", results)
+    _fail_if(_enrich_failed(results), "Enrich")
 
 
 @cli.command()
@@ -106,6 +108,7 @@ def run(year, time_filter, full_details, no_llm, commit):
     click.echo("=== Step 1/4: Scraping Amazon ===")
     scrape_results = run_scraper(year=year, time_filter=time_filter, full_details=full_details)
     _print_results("Scrape", scrape_results)
+    _fail_if(_scrape_failed(scrape_results), "Scrape")
 
     click.echo("\n=== Step 2/4: Matching transactions ===")
     match_results = run_matcher()
@@ -117,9 +120,10 @@ def run(year, time_filter, full_details, no_llm, commit):
 
     click.echo("\n=== Step 4/4: Enriching Firefly III ===")
     if not commit:
-        click.echo("(DRY-RUN mode — pass --commit to write changes)")
+        click.echo("(DRY-RUN mode, pass --commit to write changes)")
     enrich_results = run_writer(commit=commit)
     _print_results("Enrich", enrich_results)
+    _fail_if(_enrich_failed(enrich_results), "Enrich")
 
     click.echo("\n=== Pipeline complete ===")
 
@@ -167,6 +171,31 @@ def status():
         click.echo("\nNo sync runs recorded yet.")
 
     click.echo(f"\nDatabase: {config.DB_PATH}")
+
+
+def _scrape_failed(results: dict):
+    """Reason the scrape failed, or None. Fetching the order history or the
+    transaction list failing outright is a failure; a single order or
+    transaction that could not be stored is not."""
+    n = results.get("fetch_failures", 0)
+    if n:
+        return f"{n} Amazon fetch(es) failed (order history and/or transactions)"
+    return None
+
+
+def _enrich_failed(results: dict):
+    """Reason the enrich step failed, or None: every matched record errored."""
+    errors, matches = results.get("errors", 0), results.get("matches", 0)
+    if matches and errors >= matches:
+        return f"all {matches} matched records failed"
+    return None
+
+
+def _fail_if(reason, stage: str):
+    """Exit 1 with an error log line when reason is set."""
+    if reason:
+        logger.error("%s FAILED: %s", stage, reason)
+        sys.exit(1)
 
 
 def _print_results(stage: str, results: dict):

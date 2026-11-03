@@ -1,8 +1,10 @@
 """Configuration for the Amazon Order Enrichment Pipeline."""
 
 import json
+import logging
 import os
 from pathlib import Path
+from typing import Optional
 
 # --- Paths ---
 # All state lives under one base dir, STATE_DIR (default /state). Logs go to
@@ -48,373 +50,147 @@ AMAZON_OTP_SECRET_VAR = "AMAZON_OTP_SECRET_KEY"
 MATCH_DATE_WINDOW_DAYS = 3
 MATCH_AMOUNT_TOLERANCE = 0.0  # exact match by default
 
-# --- Category Keyword Mappings ---
-# Ordered list of (pattern, category) tuples — checked top to bottom, first match wins.
-# More specific patterns MUST come before generic ones.
-CATEGORY_KEYWORDS = [
-    # Pets (before generic "food", "collar", etc.)
-    ("dog food", "Pet Food & Supplies"),
-    ("cat food", "Pet Food & Supplies"),
-    ("cat litter", "Pet Food & Supplies"),
-    ("pet food", "Pet Food & Supplies"),
-    ("dog treat", "Pet Food & Supplies"),
-    ("dog bed", "Pet Food & Supplies"),
-    ("dog toy", "Pet Food & Supplies"),
-    ("pet", "Pet Food & Supplies"),
-    ("leash", "Pet Food & Supplies"),
-    ("aquarium", "Pet Food & Supplies"),
-    ("fish tank", "Pet Food & Supplies"),
-    # Baby (before generic terms)
-    ("diaper", "Kids"),
-    ("baby", "Kids"),
-    ("infant", "Kids"),
-    ("pacifier", "Kids"),
-    ("stroller", "Kids"),
-    ("nursery", "Kids"),
-    # Auto (before generic "car", "filter")
-    ("car seat", "Auto & Transport"),
-    ("dash cam", "Auto & Transport"),
-    ("floor mat", "Auto & Transport"),
-    ("motor oil", "Auto & Transport"),
-    ("automotive", "Auto & Transport"),
-    ("wiper", "Auto & Transport"),
-    ("tire", "Auto & Transport"),
-    ("air filter", "Auto & Transport"),
-    # Kitchen / Home (before generic "coffee", "water")
-    ("coffee maker", "Home"),
-    ("water filter", "Home"),
-    ("knife set", "Home"),
-    ("cutting board", "Home"),
-    ("tupperware", "Home"),
-    ("kitchen", "Home"),
-    ("spatula", "Home"),
-    ("blender", "Home"),
-    # Electronics (specific combos before generic)
-    ("echo dot", "Electronics"),
-    ("fire tv", "Electronics"),
-    ("ring doorbell", "Electronics"),
-    ("smart plug", "Electronics"),
-    ("surge protector", "Electronics"),
-    ("power strip", "Electronics"),
-    ("hard drive", "Electronics"),
-    ("flash drive", "Electronics"),
-    ("mouse pad", "Electronics"),
-    ("cable", "Electronics"),
-    ("charger", "Electronics"),
-    ("adapter", "Electronics"),
-    ("hdmi", "Electronics"),
-    ("usb", "Electronics"),
-    ("battery", "Electronics"),
-    ("bluetooth", "Electronics"),
-    ("headphone", "Electronics"),
-    ("earbud", "Electronics"),
-    ("speaker", "Electronics"),
-    ("keyboard", "Electronics"),
-    ("webcam", "Electronics"),
-    ("monitor", "Electronics"),
-    ("ssd", "Electronics"),
-    ("kindle", "Electronics"),
-    ("alexa", "Electronics"),
-    # Groceries
-    ("grocery", "Groceries"),
-    ("snack", "Groceries"),
-    ("cereal", "Groceries"),
-    ("protein bar", "Groceries"),
-    ("tea bag", "Groceries"),
-    ("sparkling water", "Groceries"),
-    ("vitamin water", "Groceries"),
-    # Home Supplies
-    ("laundry detergent", "Home"),
-    ("paper towel", "Home"),
-    ("toilet paper", "Home"),
-    ("air freshener", "Home"),
-    ("trash bag", "Home"),
-    ("curtain", "Home"),
-    ("pillow", "Home"),
-    ("bedding", "Home"),
-    ("sheet", "Home"),
-    ("towel", "Home"),
-    ("blanket", "Home"),
-    ("mattress", "Home"),
-    ("candle", "Home"),
-    ("cleaning", "Home"),
-    ("sponge", "Home"),
-    ("container", "Home"),
-    ("pan", "Home"),
-    ("pot", "Home"),
-    # Home Improvement
-    ("light bulb", "Home Improvement"),
-    ("shelf", "Home Improvement"),
-    ("mount", "Home Improvement"),
-    ("drill", "Home Improvement"),
-    ("screw", "Home Improvement"),
-    ("paint", "Home Improvement"),
-    ("garden", "Home Improvement"),
-    ("plant", "Home Improvement"),
-    ("soil", "Home Improvement"),
-    ("seed", "Home Improvement"),
-    ("hose", "Home Improvement"),
-    ("lawn", "Home Improvement"),
-    ("fertilizer", "Home Improvement"),
-    # Furnishings
-    ("furniture", "Furnishings"),
-    ("desk", "Furnishings"),
-    ("chair", "Furnishings"),
-    ("lamp", "Furnishings"),
-    ("rug", "Furnishings"),
-    ("bookcase", "Furnishings"),
-    # Clothing
-    ("shirt", "Clothing"),
-    ("pants", "Clothing"),
-    ("dress", "Clothing"),
-    ("jacket", "Clothing"),
-    ("coat", "Clothing"),
-    ("sock", "Clothing"),
-    ("underwear", "Clothing"),
-    ("shoe", "Clothing"),
-    ("boot", "Clothing"),
-    ("sandal", "Clothing"),
-    ("hat", "Clothing"),
-    ("glove", "Clothing"),
-    ("scarf", "Clothing"),
-    ("belt", "Clothing"),
-    # Health
-    ("vitamin", "Health"),
-    ("supplement", "Health"),
-    ("medicine", "Health"),
-    ("bandage", "Health"),
-    ("first aid", "Health"),
-    ("thermometer", "Health"),
-    ("toothbrush", "Health"),
-    ("toothpaste", "Health"),
-    ("floss", "Health"),
-    ("shampoo", "Health"),
-    ("conditioner", "Health"),
-    ("lotion", "Health"),
-    ("sunscreen", "Health"),
-    ("deodorant", "Health"),
-    # Books
-    ("textbook", "Books"),
-    ("paperback", "Books"),
-    ("hardcover", "Books"),
-    ("novel", "Books"),
-    ("book", "Books"),
-    # Toys
-    ("lego", "Kids"),
-    ("puzzle", "Kids"),
-    ("board game", "Kids"),
-    ("action figure", "Kids"),
-    ("nerf", "Kids"),
-    ("playset", "Kids"),
-    ("doll", "Kids"),
-    ("toy", "Kids"),
-    # Office
-    ("ink cartridge", "Shopping"),
-    ("sticky note", "Shopping"),
-    ("label maker", "Shopping"),
-    ("stapler", "Shopping"),
-    ("binder", "Shopping"),
-    ("printer", "Shopping"),
-    ("envelope", "Shopping"),
-    ("pencil", "Shopping"),
-    ("notebook", "Shopping"),
-    # Subscriptions
-    ("subscribe & save", "Shopping"),
-    ("subscription", "Shopping"),
-    ("prime", "Shopping"),
-    ("membership", "Shopping"),
-    # Groceries — cooking ingredients & pantry
-    ("flour", "Groceries"),
-    ("salt", "Groceries"),
-    ("sugar", "Groceries"),
-    ("cocoa", "Groceries"),
-    ("cacao", "Groceries"),
-    ("spice", "Groceries"),
-    ("seasoning", "Groceries"),
-    ("olive oil", "Groceries"),
-    ("vinegar", "Groceries"),
-    ("charcoal", "Groceries"),
-    ("sprinkles", "Groceries"),
-    ("yogurt", "Groceries"),
-    ("stroopwafel", "Groceries"),
-    ("wafel", "Groceries"),
-    ("protein powder", "Groceries"),
-    ("protein blend", "Groceries"),
-    ("baking cup", "Groceries"),
-    ("stumptown", "Groceries"),
-    ("tiesta tea", "Groceries"),
-    ("tea", "Groceries"),
-    ("lavender essential", "Health"),
-    ("essential oil", "Health"),
-    ("aromatherapy", "Health"),
-    ("probiotic", "Health"),
-    # Cleaning / home supplies
-    ("dishwasher", "Home"),
-    ("dish soap", "Home"),
-    ("clorox", "Home"),
-    ("disinfect", "Home"),
-    ("toiletwan", "Home"),
-    ("toilet", "Home"),
-    ("grease cup", "Home"),
-    ("drip pan", "Home"),
-    ("griddle", "Home"),
-    ("garbage disposal", "Home Improvement"),
-    ("insink", "Home Improvement"),
-    ("compostable bag", "Home"),
-    ("sous vide", "Home"),
-    ("mason jar", "Home"),
-    ("restorer", "Home"),
-    ("rejuvenate", "Home"),
-    ("scrub sponge", "Home"),
-    ("loofah", "Home"),
-    ("cleancult", "Home"),
-    ("molly's suds", "Home"),
-    ("laundry", "Home"),
-    ("detergent", "Home"),
-    ("blueland", "Home"),
-    ("colander", "Home"),
-    ("decanter", "Home"),
-    ("wine decant", "Home"),
-    ("cork ball", "Home"),
-    ("ice cream scoop", "Home"),
-    ("nitrile glove", "Home"),
-    ("disposable glove", "Home"),
-    ("ninestars", "Home"),
-    # Personal care / beauty
-    ("facial", "Health"),
-    ("cleanser", "Health"),
-    ("micellar", "Health"),
-    ("cerave", "Health"),
-    ("feminine wash", "Health"),
-    ("body wash", "Health"),
-    ("body wipe", "Health"),
-    ("shower wipe", "Health"),
-    ("shower steamer", "Health"),
-    ("magnesium", "Health"),
-    ("magnesi-om", "Health"),
-    ("moon juice", "Health"),
-    ("mascara", "Health"),
-    ("well people", "Health"),
-    ("schmidt's", "Health"),
-    ("sonicare", "Health"),
-    ("nerve complex", "Health"),
-    ("euromedica", "Health"),
-    ("heated neck", "Health"),
-    ("sharper image", "Health"),
-    ("plant therapy", "Health"),
-    ("babo botanical", "Health"),
-    # Phone / tech accessories
-    ("phone case", "Electronics"),
-    ("screen protector", "Electronics"),
-    ("spigen", "Electronics"),
-    ("pixel", "Electronics"),
-    ("camera lens protector", "Electronics"),
-    ("sticker printer", "Electronics"),
-    ("mini printer", "Electronics"),
-    ("printpod", "Electronics"),
-    ("monitor light", "Electronics"),
-    ("displayport", "Electronics"),
-    ("ethernet", "Electronics"),
-    ("dell", "Electronics"),
-    ("laptop charger", "Electronics"),
-    ("techmatte", "Electronics"),
-    ("lightning adapter", "Electronics"),
-    ("shokz", "Electronics"),
-    ("bone conduction", "Electronics"),
-    ("headphone", "Electronics"),
-    ("tpms", "Auto & Transport"),
-    # Auto — Tesla/vehicle specific
-    ("tesla", "Auto & Transport"),
-    ("grille mesh", "Auto & Transport"),
-    ("windshield repair", "Auto & Transport"),
-    ("rain-x", "Auto & Transport"),
-    ("diesel", "Auto & Transport"),
-    ("noco", "Auto & Transport"),
-    ("battery charger", "Auto & Transport"),
-    ("lifting jack", "Auto & Transport"),
-    ("chirano", "Auto & Transport"),
-    # Kids party / decorations
-    ("birthday decoration", "Kids"),
-    ("birthday candle", "Kids"),
-    ("party supplies", "Kids"),
-    ("temporary tattoo", "Kids"),
-    ("mermaid", "Kids"),
-    ("spider themed", "Kids"),
-    ("cake topper", "Kids"),
-    ("bunco", "Kids"),
-    ("board game", "Kids"),
-    ("call to adventure", "Kids"),
-    ("frisbee", "Kids"),
-    ("flying disc", "Kids"),
-    ("cosplay", "Clothing"),
-    ("costume", "Clothing"),
-    ("pajama", "Clothing"),
-    ("onesie", "Clothing"),
-    ("hoodie", "Clothing"),
-    ("fleece", "Clothing"),
-    ("jumpsuit", "Clothing"),
-    ("sneaker", "Clothing"),
-    ("reebok", "Clothing"),
-    ("fashion tape", "Clothing"),
-    ("clothing tape", "Clothing"),
-    # Swim
-    ("swim", "Clothing"),
-    ("nose clip", "Clothing"),
-    ("nose plug", "Clothing"),
-    ("float jacket", "Clothing"),
-    # Fitness
-    ("dumbbell", "Health"),
-    ("exercise band", "Health"),
-    ("resistance band", "Health"),
-    ("yoga ball", "Health"),
-    ("exercise ball", "Health"),
-    # Kids / learning
-    ("leapfrog", "Kids"),
-    ("imagine ink", "Kids"),
-    ("sticker", "Kids"),
-    ("marker", "Kids"),
-    ("stencil", "Kids"),
-    ("crochet", "Books"),
-    ("amigurumi", "Books"),
-    # Home décor / bedding
-    ("quilt", "Home"),
-    ("picture hanging", "Home Improvement"),
-    ("magnet", "Home Improvement"),
-    ("neodymium", "Home Improvement"),
-    ("door draft", "Home Improvement"),
-    ("door sweep", "Home Improvement"),
-    ("door buddy", "Home Improvement"),
-    ("door stopper", "Home Improvement"),
-    ("door strap", "Home Improvement"),
-    ("water filter", "Home Improvement"),
-    ("frizzlife", "Home Improvement"),
-    ("waterdrop", "Home Improvement"),
-    ("filtrete", "Home Improvement"),
-    ("furnace filter", "Home Improvement"),
-    ("air filter", "Home Improvement"),
-    # Outdoor / camping
-    ("camping chair", "Shopping"),
-    ("kelty", "Shopping"),
-    # Pet supplies
-    ("cat litter", "Pet Food & Supplies"),
-    ("boxie", "Pet Food & Supplies"),
-    ("nulo", "Pet Food & Supplies"),
-    ("cat food", "Pet Food & Supplies"),
-    ("door buddy", "Pet Food & Supplies"),
-    # Books
-    ("micro-frontend", "Books"),
-    ("conversation deck", "Books"),
-    ("fair play", "Books"),
-    # Generic fallbacks (last)
-    ("food", "Groceries"),
-    ("coffee", "Groceries"),
-    ("dog", "Pet Food & Supplies"),
-    ("cat collar", "Pet Food & Supplies"),
-    ("treats", "Pet Food & Supplies"),
-    ("car", "Auto & Transport"),
-    ("hook", "Home Improvement"),
-    ("pen", "Shopping"),
-]
+# --- Classification and matching rules (data file, not code) ---
+# The keyword rules, the LLM fallback category and the Amazon-transaction
+# match rules are household data, so they live in a JSON file under STATE_DIR
+# (override: AMAZON_RULES_FILE) and are loaded on first use. See README.md for
+# the format. Without the file the job logs a warning and runs with the
+# generic defaults below: no keyword rules (items stay unclassified unless an
+# LLM key is set), no fallback category, and Firefly transactions count as
+# Amazon only when the description or destination mentions "amazon" or "amzn".
+RULES_FILE_ENV = "AMAZON_RULES_FILE"
+RULES_FILE_NAME = "amazon_rules.json"
+
+DEFAULT_RULES = {
+    # Ordered (pattern, category) pairs, matched as lowercase substrings of
+    # the item title, top to bottom, first match wins.
+    "category_keywords": [],
+    # Category used when the LLM answers with a name that is not a Firefly
+    # category, and offered to the LLM as the "none fit" answer. None: no
+    # fallback, the item stays unclassified.
+    "llm_fallback_category": None,
+    # A Firefly withdrawal is a candidate for matching when any of these
+    # lowercase substrings appears in a split's description or destination
+    # name, or its category name (lowercased) is in category_names.
+    "amazon_transaction_match": {
+        "description_keywords": ["amazon", "amzn"],
+        "destination_keywords": ["amazon", "amzn"],
+        "category_names": [],
+    },
+}
+
+_MATCH_KEYS = ("description_keywords", "destination_keywords", "category_names")
+
+
+class RulesError(RuntimeError):
+    """The rules file exists but cannot be used."""
+
+
+def rules_path() -> Path:
+    """Path of the rules file: AMAZON_RULES_FILE, else $STATE_DIR/amazon_rules.json."""
+    override = os.getenv(RULES_FILE_ENV, "").strip()
+    if override:
+        return Path(override)
+    return Path(os.getenv("STATE_DIR", "/state")) / RULES_FILE_NAME
+
+
+def _str_list(value, where: str) -> list:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise RulesError(f"{where} must be a list of non-empty strings")
+    return [v.lower() for v in value]
+
+
+def parse_rules(data, source: str = "rules") -> dict:
+    """Validate a rules document and return the effective rules (defaults for
+    missing keys, patterns lowercased). Raises RulesError when it is invalid."""
+    if not isinstance(data, dict):
+        raise RulesError(f"{source}: top level must be a JSON object")
+    rules = {
+        "category_keywords": list(DEFAULT_RULES["category_keywords"]),
+        "llm_fallback_category": DEFAULT_RULES["llm_fallback_category"],
+        "amazon_transaction_match": {k: list(v) for k, v in DEFAULT_RULES["amazon_transaction_match"].items()},
+        "unknown_keys": sorted(k for k in data if k not in DEFAULT_RULES and k not in ("version", "comment")),
+    }
+
+    if "category_keywords" in data:
+        kws = data["category_keywords"]
+        if not isinstance(kws, list):
+            raise RulesError(f"{source}: category_keywords must be a list of [pattern, category] pairs")
+        parsed = []
+        for i, pair in enumerate(kws):
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or not all(isinstance(v, str) and v.strip() for v in pair)):
+                raise RulesError(f"{source}: category_keywords[{i}] must be a [pattern, category] pair of non-empty strings")
+            parsed.append((pair[0].lower(), pair[1]))
+        rules["category_keywords"] = parsed
+
+    if "llm_fallback_category" in data:
+        fb = data["llm_fallback_category"]
+        if fb is not None and not (isinstance(fb, str) and fb.strip()):
+            raise RulesError(f"{source}: llm_fallback_category must be a non-empty string or null")
+        rules["llm_fallback_category"] = fb
+
+    if "amazon_transaction_match" in data:
+        m = data["amazon_transaction_match"]
+        if not isinstance(m, dict):
+            raise RulesError(f"{source}: amazon_transaction_match must be an object")
+        for key in m:
+            if key not in _MATCH_KEYS:
+                rules["unknown_keys"].append(f"amazon_transaction_match.{key}")
+        for key in _MATCH_KEYS:
+            if key in m:
+                rules["amazon_transaction_match"][key] = _str_list(m[key], f"{source}: amazon_transaction_match.{key}")
+    return rules
+
+
+def load_rules(path: Optional[Path] = None) -> dict:
+    """Read and validate the rules file. A missing file gives the defaults and
+    a warning; an unreadable or invalid file raises RulesError. Logs counts
+    only, never the rules themselves."""
+    path = Path(path) if path else rules_path()
+    log = logging.getLogger("config")
+    if not path.is_file():
+        log.warning("Amazon rules file %s not found: using the empty defaults "
+                    "(no keyword rules, no fallback category). Set %s or put the file in STATE_DIR.",
+                    path, RULES_FILE_ENV)
+        rules = parse_rules({}, str(path))
+        rules["source"] = None
+        return rules
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise RulesError(f"Amazon rules file {path} could not be read: {type(e).__name__}: {e}") from None
+    rules = parse_rules(data, str(path))
+    rules["source"] = str(path)
+    if rules["unknown_keys"]:
+        log.warning("Amazon rules file %s: ignoring unknown keys %s", path, ", ".join(rules["unknown_keys"]))
+    m = rules["amazon_transaction_match"]
+    log.info("Loaded Amazon rules from %s: %d keyword rules, %d categories, fallback category %s, "
+             "match keywords %d description / %d destination / %d category names",
+             path, len(rules["category_keywords"]),
+             len({c for _, c in rules["category_keywords"]}),
+             "set" if rules["llm_fallback_category"] else "unset",
+             len(m["description_keywords"]), len(m["destination_keywords"]), len(m["category_names"]))
+    return rules
+
+
+_RULES: Optional[dict] = None
+
+
+def get_rules() -> dict:
+    """The rules for this process, loaded on first use."""
+    global _RULES
+    if _RULES is None:
+        _RULES = load_rules()
+    return _RULES
+
+
+def reset_rules():
+    """Forget the loaded rules (tests)."""
+    global _RULES
+    _RULES = None
+
 
 # --- LLM Settings (for Tier 2 classification fallback) ---
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "anthropic")  # "anthropic" or "openai"

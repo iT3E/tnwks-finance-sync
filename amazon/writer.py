@@ -1,4 +1,4 @@
-"""Firefly Writer — updates Firefly III transactions with enriched Amazon data.
+"""Firefly Writer: updates Firefly III transactions with enriched Amazon data.
 
 Updates:
 - Sets category to the classified item category
@@ -62,14 +62,16 @@ def run_writer(commit: bool = False) -> dict:
         commit: If False (default), only log what would change (dry-run).
                 If True, actually write to Firefly III.
 
-    Returns a summary dict.
+    Returns a summary dict. "matches" is the number of matched records looked
+    at; when every one of them failed ("errors" == "matches" > 0, e.g. Firefly
+    is down) the enrich command exits non-zero. Single failures are tolerated.
     """
     mode = "COMMIT" if commit else "DRY-RUN"
     logger.info("Starting Firefly writer in %s mode...", mode)
 
     client = FireflyClient()
     results = {"updated": 0, "skipped_override": 0, "skipped_no_category": 0,
-               "skipped_already_enriched": 0, "errors": 0}
+               "skipped_already_enriched": 0, "errors": 0, "matches": 0}
 
     # Ensure required tags exist in Firefly
     if commit:
@@ -81,6 +83,7 @@ def run_writer(commit: bool = False) -> dict:
             logger.warning("No matched orders. Run 'match' first.")
             return results
 
+        results["matches"] = len(matched)
         for match in matched:
             firefly_id = match["firefly_transaction_id"]
             order_number = match["order_number"]
@@ -99,13 +102,13 @@ def run_writer(commit: bool = False) -> dict:
 
                 # Respect manual-override
                 if MANUAL_OVERRIDE_TAG in existing_tags:
-                    logger.debug("Skipping Firefly #%d — has manual-override tag", firefly_id)
+                    logger.debug("Skipping Firefly #%d: has manual-override tag", firefly_id)
                     results["skipped_override"] += 1
                     continue
 
                 # Skip if already enriched
                 if ENRICHED_TAG in existing_tags:
-                    logger.debug("Skipping Firefly #%d — already enriched", firefly_id)
+                    logger.debug("Skipping Firefly #%d: already enriched", firefly_id)
                     results["skipped_already_enriched"] += 1
                     continue
 
@@ -116,7 +119,7 @@ def run_writer(commit: bool = False) -> dict:
                 category = _pick_category(items)
                 if not category:
                     results["skipped_no_category"] += 1
-                    logger.debug("Skipping Firefly #%d — no categorized items for order %s",
+                    logger.debug("Skipping Firefly #%d: no categorized items for order %s",
                                  firefly_id, order_number)
                     continue
 
@@ -163,5 +166,5 @@ def _ensure_tag_exists(client: FireflyClient, tag_name: str):
     try:
         client.create_tag(tag_name)
     except Exception:
-        # Tag likely already exists — 422 is expected
+        # Tag likely already exists; 422 is expected
         pass

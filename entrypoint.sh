@@ -34,7 +34,9 @@ Runs the weekly Amazon enrichment pipeline, stopping at the first failing step:
   main.py enrich --commit
 
 Takes no arguments. Needs AMAZON_USERNAME, AMAZON_PASSWORD, AMAZON_OTP_SECRET_KEY,
-FIREFLY_TOKEN (or FIREFLY_TOKEN_FILE) and a writable STATE_DIR.
+FIREFLY_TOKEN (or FIREFLY_TOKEN_FILE) and a writable STATE_DIR. Classification
+rules come from STATE_DIR/amazon_rules.json (or AMAZON_RULES_FILE); without it
+nothing is classified by keyword.
 Exits with the failing step's exit code.
 EOF
 }

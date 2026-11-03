@@ -5,12 +5,14 @@ Checks, without changing any state:
   - the required environment variables are set (names only, values are never printed)
   - STATE_DIR exists and is writable (a probe file is created and removed)
   - the expected state files exist and are writable (missing ones are reported, never created)
+  - the Amazon rules file, if present, is valid (counts only; missing is a warning)
   - Firefly III answers GET /api/v1/about with the configured token
 
 It never calls Simplifi (a token refresh would rotate the refresh token) or Amazon.
 Exit code 0 when every check passes, 1 otherwise.
 """
 import argparse
+import json
 import os
 import sys
 import tempfile
@@ -69,6 +71,24 @@ def check_state_file(label: str, path: Path, rewritten: bool):
         fail(f"state file not writable (the job rewrites it): {label} ({path})")
         return
     ok(f"state file present: {label} ({path}, {path.stat().st_size} bytes)")
+
+
+def check_rules():
+    path = amazon_config.rules_path()
+    if not path.is_file():
+        warn(f"amazon rules file not present: {path} (classify runs with the empty defaults: "
+             f"no keyword rules, no fallback category)")
+        return
+    try:
+        with open(path, encoding="utf-8") as f:
+            rules = amazon_config.parse_rules(json.load(f), str(path))
+    except (OSError, ValueError, amazon_config.RulesError) as e:
+        fail(f"amazon rules file {path} is invalid: {type(e).__name__}")
+        return
+    if rules["unknown_keys"]:
+        warn(f"amazon rules file has unknown keys: {', '.join(rules['unknown_keys'])}")
+    ok(f"amazon rules file present: {path} ({len(rules['category_keywords'])} keyword rules, "
+       f"fallback category {'set' if rules['llm_fallback_category'] else 'unset'})")
 
 
 def check_firefly(url: str):
@@ -145,6 +165,7 @@ def main():
                 ok(f"{label} present: {d}")
             else:
                 warn(f"{label} not present yet (created on first run): {d}")
+        check_rules()
 
     # Firefly connectivity
     if source:

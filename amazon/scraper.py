@@ -1,4 +1,4 @@
-"""Amazon Scraper — pulls order and transaction history using the amazon-orders library.
+"""Amazon Scraper: pulls order and transaction history using the amazon-orders library.
 
 Authenticates via environment variables: AMAZON_USERNAME, AMAZON_PASSWORD, AMAZON_OTP_SECRET_KEY.
 Stores orders, items, and transactions in SQLite.
@@ -47,7 +47,8 @@ def _get_session() -> AmazonSession:
         config=amazon_config,
     )
     session.login()
-    logger.info("Amazon session authenticated for %s", username)
+    # Never log the login (an email address) or any other credential.
+    logger.info("Amazon session authenticated")
     return session
 
 
@@ -80,16 +81,19 @@ def run_scraper(year: int = None, time_filter: str = None, full_details: bool = 
     Args:
         year: Specific year to fetch orders for. Defaults to current year.
         time_filter: Time filter string (e.g., "last30", "months-3").
-        full_details: If True, fetch full details per order (slow — 1 request per order).
+        full_details: If True, fetch full details per order (slow, 1 request per order).
 
     Returns:
-        Summary dict with counts.
+        Summary dict with counts. "fetch_failures" counts the order-history
+        and transaction-list fetches that failed outright; the scrape command
+        exits non-zero when it is above 0. "errors" also counts single orders
+        or transactions that could not be stored, which are tolerated.
     """
     logger.info("Starting Amazon scrape (year=%s, time_filter=%s, full_details=%s)",
                 year, time_filter, full_details)
 
     session = _get_session()
-    results = {"orders": 0, "items": 0, "transactions": 0, "errors": 0}
+    results = {"orders": 0, "items": 0, "transactions": 0, "errors": 0, "fetch_failures": 0}
 
     # --- Scrape Orders ---
     try:
@@ -148,6 +152,7 @@ def run_scraper(year: int = None, time_filter: str = None, full_details: bool = 
     except Exception as e:
         logger.error("Failed to fetch orders: %s", e)
         results["errors"] += 1
+        results["fetch_failures"] += 1
 
     # --- Scrape Transactions ---
     try:
@@ -179,9 +184,15 @@ def run_scraper(year: int = None, time_filter: str = None, full_details: bool = 
     except Exception as e:
         logger.error("Failed to fetch transactions: %s", e)
         results["errors"] += 1
+        results["fetch_failures"] += 1
 
     # Log sync result
-    status = "success" if results["errors"] == 0 else "partial"
+    if results["fetch_failures"]:
+        status = "failed"
+    elif results["errors"]:
+        status = "partial"
+    else:
+        status = "success"
     with db.get_db() as conn:
         db.log_sync(conn, results["orders"], results["items"], results["transactions"],
                      status, json.dumps(results))

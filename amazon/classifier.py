@@ -1,6 +1,7 @@
-"""Category Classifier — classifies Amazon items into Firefly III spending categories.
+"""Category Classifier: classifies Amazon items into Firefly III spending categories.
 
-Tier 1: Keyword/rule-based matching against config.CATEGORY_KEYWORDS
+Tier 1: Keyword/rule-based matching against the category_keywords of the rules
+        file (config.get_rules(), $STATE_DIR/amazon_rules.json)
 Tier 2: LLM fallback (Anthropic or OpenAI) with SQLite caching
 """
 
@@ -30,7 +31,7 @@ def _classify_by_keyword(title: str) -> Optional[str]:
     Returns the category name or None if no match.
     """
     title_lower = title.lower()
-    for pattern, category in config.CATEGORY_KEYWORDS:
+    for pattern, category in config.get_rules()["category_keywords"]:
         if pattern in title_lower:
             return category
     return None
@@ -58,13 +59,15 @@ def _classify_by_llm(title: str, valid_categories: list[str]) -> Optional[str]:
         return None
 
     category_list = "\n".join(f"- {c}" for c in sorted(valid_categories))
+    fallback = config.get_rules()["llm_fallback_category"]
     prompt = (
         f"Classify this Amazon product into exactly one spending category.\n\n"
         f"Product: {title}\n\n"
         f"Valid categories (pick one):\n{category_list}\n\n"
-        f"Respond with ONLY the category name, nothing else. "
-        f"If none fit well, respond with 'Shopping'."
+        f"Respond with ONLY the category name, nothing else."
     )
+    if fallback:
+        prompt += f" If none fit well, respond with '{fallback}'."
 
     try:
         if config.LLM_PROVIDER == "anthropic":
@@ -187,13 +190,18 @@ def run_classifier(use_llm: bool = True) -> dict:
                         logger.debug("LLM classified '%s' -> %s", title[:60], category)
                         continue
                     elif category:
-                        # LLM returned a category not in Firefly — fall back to Shopping
-                        logger.warning("LLM returned invalid category '%s' for '%s', defaulting to Shopping",
+                        # LLM returned a category not in Firefly: use the rules
+                        # file's fallback category, if it has one.
+                        fallback = config.get_rules()["llm_fallback_category"]
+                        if fallback:
+                            logger.warning("LLM returned invalid category '%s' for '%s', defaulting to the fallback category",
+                                           category, title[:60])
+                            db.cache_category(conn, thash, title, fallback, source="llm")
+                            conn.execute("UPDATE items SET category = ? WHERE id = ?", (fallback, item["id"]))
+                            results["llm"] += 1
+                            continue
+                        logger.warning("LLM returned invalid category '%s' for '%s' and no fallback category is set",
                                        category, title[:60])
-                        db.cache_category(conn, thash, title, "Shopping", source="llm")
-                        conn.execute("UPDATE items SET category = ? WHERE id = ?", ("Shopping", item["id"]))
-                        results["llm"] += 1
-                        continue
 
                 results["failed"] += 1
                 logger.debug("Could not classify: '%s'", title[:80])

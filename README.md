@@ -13,9 +13,10 @@ Container image for two finance jobs that feed Firefly III:
 Image: `ghcr.io/it3e/tnwks-finance-sync:<version>` (also `:sha-<short>`), built and
 pushed by CI on a `v*` tag. Runs as uid/gid 1000.
 
-This repo holds code only. State and credentials never go in git or the image
-(`.dockerignore` denies everything except the files the Dockerfile copies, and CI
-fails the build if the image contains a state or secret file).
+This repo holds code only. State, credentials and household data (the Amazon
+classification rules) never go in git or the image (`.dockerignore` denies
+everything except the files the Dockerfile copies, and CI fails the build if the
+image contains a state, secret or rules file).
 
 ## Commands
 
@@ -27,11 +28,13 @@ docker run --rm IMAGE selfcheck [--job all|sync|amazon-enrich]
 docker run --rm IMAGE amazon status                    # the amazon CLI directly (debugging)
 ```
 
-Logs go to stdout. Each command exits non-zero on failure.
+Logs go to stdout. Each command exits non-zero on failure; see
+[Exit codes](#exit-codes) for exactly what counts as one.
 
 `selfcheck` checks that the required env is set (names only, values are never
 printed), that `STATE_DIR` is writable, that the state files exist (it reports
-missing ones and never creates them) and that Firefly answers
+missing ones and never creates them), that the Amazon rules file is valid
+(a missing one is a warning) and that Firefly answers
 `GET /api/v1/about` with the token. It never calls Simplifi, because refreshing
 rotates the Simplifi refresh token, and never calls Amazon.
 
@@ -54,7 +57,7 @@ rotates the Simplifi refresh token, and never calls Amazon.
 
 Per-file overrides (default under `STATE_DIR`): `SIMPLIFI_TOKEN_FILE`,
 `SYNC_STATE_FILE`, `ACCOUNT_MAP_FILE`, `CATEGORY_MAP_FILE`, `AMAZON_DB_PATH`,
-`AMAZON_OUTPUT_DIR`, `AMAZONORDERS_CONFIG_DIR`.
+`AMAZON_OUTPUT_DIR`, `AMAZONORDERS_CONFIG_DIR`, `AMAZON_RULES_FILE`.
 
 ## State files
 
@@ -67,9 +70,77 @@ Per-file overrides (default under `STATE_DIR`): `SIMPLIFI_TOKEN_FILE`,
 | `$STATE_DIR/amazon_orders.db` | amazon-enrich | SQLite (WAL, so `-wal`/`-shm` files appear next to it). |
 | `$STATE_DIR/amazon-output/` | amazon-enrich | amazon-orders debug output dir. |
 | `$STATE_DIR/amazonorders/` | amazon-enrich | amazon-orders `config.yml` (optional) and `cookies.json` session jar. |
+| `$STATE_DIR/amazon_rules.json` | amazon-enrich | Classification and match rules, read only. Seed it; see below. |
 
 Only one copy of the sync may ever run against a given Simplifi token: two runs
 racing the refresh would leave one holding a dead refresh token.
+
+## Amazon rules file
+
+The keyword rules, category names and match rules come from the household's own
+purchases, so they are data, not code. `amazon-enrich` reads them from
+`$STATE_DIR/amazon_rules.json` (or `AMAZON_RULES_FILE`) on first use and logs
+only counts:
+
+```json
+{
+  "version": 1,
+  "category_keywords": [["blue widget", "Category A"], ["widget", "Category B"]],
+  "llm_fallback_category": "Category B",
+  "amazon_transaction_match": {
+    "description_keywords": ["amazon", "amzn"],
+    "destination_keywords": ["amazon", "amzn"],
+    "category_names": []
+  }
+}
+```
+
+- `category_keywords`: ordered `[pattern, category]` pairs. A pattern matches as a
+  case-insensitive substring of the item title; the first match wins, so put
+  specific patterns before generic ones. Categories should exist in Firefly.
+- `llm_fallback_category`: used when the LLM answers with a name that is not a
+  Firefly category, and offered to it as the "none fit" answer. `null`: no
+  fallback, the item stays unclassified.
+- `amazon_transaction_match`: a Firefly withdrawal is a match candidate when a
+  split's description or destination name contains one of the keywords, or its
+  category name equals one of `category_names` (all case-insensitive).
+
+Every key is optional; a missing key keeps its default (shown above, with no
+keyword rules and no fallback). A key that is present replaces the default list.
+Unknown keys are logged as a warning. If the file is missing the job logs a
+warning and runs with the defaults: nothing is classified by keyword, only by
+the LLM if a key is set. An unreadable or invalid file is an error (exit 1).
+
+## Exit codes
+
+Non-zero means the run failed and needs a look (a Kubernetes Job failure).
+Everything else the jobs tolerate exits 0 and is only logged.
+
+| Job | Exit | When |
+|---|---|---|
+| all | 2 | Usage error (unknown command or option). |
+| `sync` | 2 | Missing `SIMPLIFI_CLIENT_ID`, `SIMPLIFI_CLIENT_SECRET` or the Firefly token. |
+| `sync` | 1 | Any unhandled error: Simplifi token file missing or unreadable, Simplifi token refresh, dataset, account, category or transaction fetch failing, Firefly `/about` failing, state files not writable. |
+| `sync` | 1 | More than 10 Simplifi transactions failing schema validation (`Too many validation failures! HALTING sync.`). |
+| `sync` | 1 | More than 50 transactions failing to post to Firefly (`Too many errors! HALTING sync.`). State is saved with `halted: true` and reconciliation is skipped, so opening balances are not adjusted around the missing transactions. |
+| `sync` | 1 | A Firefly account that could not be created (`Failed to create account`). The rest of the sync and the reconciliation still run first. |
+| `sync` | 1 | A reconciliation failure: a Firefly account that could not be fetched or corrected (`Reconciliation failures`). The other accounts are still reconciled first. |
+| `sync` | 0 | Up to 50 transactions failing to post (`Failed txn ...`); they are retried next run. |
+| `sync` | 0 | Up to 10 schema validation failures (skipped). |
+| `sync` | 0 | Drift corrected, including `ALERT drift ...` (at or above $100). Alert on that log line. |
+| `sync` | 0 | Refresh wait timed out (`Proceeding with potentially stale data`), a refresh trigger failing for one institution, or a `BROKEN CONNECTION` account. |
+| `amazon-enrich` | step's code | Stops at the first failing step and exits with its code. |
+| `amazon-enrich` | 1 | scrape: Amazon login failing, or `AMAZON_USERNAME` or `AMAZON_PASSWORD` missing. |
+| `amazon-enrich` | 1 | scrape: fetching the order history or the transaction list failing (`Failed to fetch orders`, `Failed to fetch transactions`, then `Scrape FAILED`). The other fetch still runs and is stored first. |
+| `amazon-enrich` | 1 | match: any Firefly error (the transaction list fetch is not caught). |
+| `amazon-enrich` | 1 | classify: the rules file exists but is unreadable or invalid. |
+| `amazon-enrich` | 1 | enrich: every matched record failing (`Enrich FAILED: all N matched records failed`, e.g. Firefly down). |
+| `amazon-enrich` | 1 | Any other unhandled error (database, Firefly token missing). |
+| `amazon-enrich` | 0 | scrape: a single order or transaction that could not be stored (`Error processing order ...`). |
+| `amazon-enrich` | 0 | match or classify: no data yet (`Run 'scrape' first`, `Run 'match' first`). |
+| `amazon-enrich` | 0 | classify: rules file missing (warning), Firefly categories not fetched for the LLM (warning), an LLM call failing, items left unclassified. |
+| `amazon-enrich` | 0 | enrich: some matched records failing, tag creation failing (an existing tag answers 422). |
+| `selfcheck` | 1 | Any check failed (`FAIL` lines). `WARN` lines do not fail it. |
 
 ## Development
 
@@ -77,7 +148,13 @@ racing the refresh would leave one holding a dead refresh token.
   frozen set). `amazoncaptcha` caps Pillow below 9.6, which has no cp312 wheel, so
   the Dockerfile builds wheels in a separate stage.
 - `bin/image-data-guard IMAGE` fails if the image has `*.db`, `*.sqlite*`, `.env`,
-  `*token*.json`, `account_map.json`, `category_map.json` or `sync_state.json`
-  outside site-packages.
+  `*token*.json`, `account_map.json`, `category_map.json`, `sync_state.json` or
+  `amazon_rules.json` outside site-packages.
+- Tests: `tests/` (unittest, synthetic data only), run in the built image by CI:
+  `docker run --rm -v "$PWD/tests:/tests:ro" --entrypoint python3 IMAGE -m unittest discover -s /tests -v`.
+  `tests/test_rules_equivalence.py` is local only: with `ORIGINAL_AMAZON_DIR` (the
+  old host code) and `AMAZON_RULES_FILE` (mount both) it checks that the rules
+  file reproduces the old hard-coded rules and results exactly, printing only
+  counts and hashes. Without them it is skipped.
 - `bin/privacy-check` is a copy of the tnwks-ops script; the term list is the
   `PRIVACY_TERMS` Actions secret, synced from tnwks-ops.

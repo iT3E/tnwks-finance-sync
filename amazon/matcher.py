@@ -1,4 +1,4 @@
-"""Transaction Matcher — matches Amazon transactions to Firefly III transactions.
+"""Transaction Matcher: matches Amazon transactions to Firefly III transactions.
 
 Match logic:
 - Exact amount match (within configurable tolerance)
@@ -94,16 +94,18 @@ class FireflyClient:
 
 
 def _is_amazon_transaction(firefly_txn: dict) -> bool:
-    """Check if a Firefly transaction looks like it's from Amazon."""
+    """Check if a Firefly transaction looks like it's from Amazon, using the
+    amazon_transaction_match rules (config.get_rules())."""
+    rules = config.get_rules()["amazon_transaction_match"]
     for split in firefly_txn.get("attributes", {}).get("transactions", []):
         desc = (split.get("description") or "").lower()
         dest = (split.get("destination_name") or "").lower()
         cat = (split.get("category_name") or "").lower()
-        if any(kw in desc for kw in ("amazon", "amzn", "prime video", "audible", "whole foods")):
+        if any(kw in desc for kw in rules["description_keywords"]):
             return True
-        if any(kw in dest for kw in ("amazon", "amzn")):
+        if any(kw in dest for kw in rules["destination_keywords"]):
             return True
-        if cat == "shopping":
+        if cat in rules["category_names"]:
             return True
     return False
 
@@ -251,7 +253,7 @@ def run_matcher() -> dict:
                     )
                     results["matched"] += 1
                 else:
-                    # Record as ambiguous — store the best candidate
+                    # Record as ambiguous; store the best candidate
                     db.upsert_match(
                         conn,
                         amazon_transaction_id=amz_txn["id"],

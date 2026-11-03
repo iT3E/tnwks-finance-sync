@@ -171,8 +171,8 @@ class SimplifiClient:
     def broken_agg_status(account: dict) -> Optional[str]:
         """Return the aggregator status if EVERY aggregator on this account reports a
         non-OK status (e.g. ACCOUNT_NOT_FOUND). Such an account will never refresh, so
-        it must not gate the refresh wait. Added 2026-09-27: a credit card account went
-        ACCOUNT_NOT_FOUND on 2026-08-26 and turned every daily run into a 300s timeout."""
+        it must not gate the refresh wait (otherwise every run waits out the full
+        refresh timeout)."""
         aggs = (account.get("cpData") or {}).get("aggregators") or []
         statuses = [a.get("aggStatus") for a in aggs if a.get("aggStatus")]
         if statuses and all(s != "OK" for s in statuses):
@@ -206,8 +206,8 @@ class SimplifiClient:
             if self.broken_agg_status(a):
                 continue
             # Institutions Simplifi answered ACCEPTED_NO_ACTION ("already fresh") are
-            # not re-polled, so their timestamp stays < started_at forever. Added
-            # 2026-10-04: every post-9/27 timeout coincided with >=1 already-fresh login.
+            # not re-polled, so their timestamp stays < started_at forever and would
+            # hold the wait until it times out.
             if exclude_login_ids and str(a.get("institutionLoginId")) in exclude_login_ids:
                 continue
             ts = a.get("lastSuccessfulRefreshAt")
@@ -342,8 +342,11 @@ class FireflyClient:
             "account_role": account_role,
         }
         if account_role == "ccAsset":
+            # Firefly needs a payment date for credit cards; only the day of the
+            # month matters. Default: the 1st.
             data["credit_card_type"] = credit_card_type or "monthlyFull"
-            data["monthly_payment_date"] = monthly_payment_date or "2026-04-01"
+            data["monthly_payment_date"] = (monthly_payment_date
+                                            or datetime.now().strftime("%Y-%m-01"))
         if opening_balance and opening_balance_date:
             data["opening_balance"] = str(opening_balance)
             data["opening_balance_date"] = opening_balance_date
@@ -405,6 +408,10 @@ def save_state(state: dict):
         json.dump(state, f, indent=2)
 
 
+# Failure limits for one run (see sync_transactions).
+MAX_TXN_ERRORS = 50
+MAX_VALIDATION_FAILURES = 10
+
 # Account types where transactions should NOT be synced (balance-only tracking)
 # Investment transactions (share buys/sells/rebalances) don't map to income/expense.
 # Loan accounts only need balance tracking.
@@ -412,7 +419,8 @@ BALANCE_ONLY_TYPES = {"INVESTMENT", "LOAN"}
 
 
 def sync_accounts(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: str) -> tuple:
-    """Sync accounts from Simplifi to Firefly. Returns (simplifi_id → firefly_id map, balance_only_account_ids set)."""
+    """Sync accounts from Simplifi to Firefly. Returns (simplifi_id → firefly_id map,
+    balance_only_account_ids set, number of accounts that could not be created)."""
     logger.info("Syncing accounts...")
 
     # Load existing map
@@ -430,6 +438,7 @@ def sync_accounts(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: 
 
     created = 0
     skipped = 0
+    failed = 0
 
     for sa in s_accounts:
         sid = str(sa["id"])
@@ -477,6 +486,7 @@ def sync_accounts(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: 
             created += 1
             logger.info(f"  Created: {name} (${balance:,.2f}) → {ff_id}")
         except Exception as e:
+            failed += 1
             logger.error(f"  Failed to create account {name}: {e}")
 
     # Save map
@@ -489,8 +499,8 @@ def sync_accounts(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: 
         if sa.get("type", "") in BALANCE_ONLY_TYPES:
             balance_only_ids.add(str(sa["id"]))
 
-    logger.info(f"Accounts: {created} created, {skipped} skipped, {len(account_map)} total mapped, {len(balance_only_ids)} balance-only")
-    return account_map, balance_only_ids
+    logger.info(f"Accounts: {created} created, {skipped} skipped, {failed} failed, {len(account_map)} total mapped, {len(balance_only_ids)} balance-only")
+    return account_map, balance_only_ids, failed
 
 
 def sync_categories(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: str) -> dict:
@@ -510,8 +520,13 @@ def sync_categories(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id
 def sync_transactions(simplifi: SimplifiClient, firefly: FireflyClient,
                        dataset_id: str, account_map: dict, category_map: dict,
                        balance_only_ids: set = None,
-                       skip_pending: bool = True):
-    """Sync transactions from Simplifi to Firefly III."""
+                       skip_pending: bool = True) -> dict:
+    """Sync transactions from Simplifi to Firefly III.
+
+    Single failed transactions are logged and counted; the sync carries on and
+    retries them next run. More than MAX_TXN_ERRORS failures halts the sync
+    (returned as halted=True; the caller exits non-zero). More than
+    MAX_VALIDATION_FAILURES schema failures exits 1 straight away."""
     logger.info("Syncing transactions...")
     if balance_only_ids is None:
         balance_only_ids = set()
@@ -526,12 +541,13 @@ def sync_transactions(simplifi: SimplifiClient, firefly: FireflyClient,
     skipped = 0
     errors = 0
     validation_failures = 0
+    halted = False
 
     for txn in s_txns:
         # Validate schema
         if not validate_transaction(txn):
             validation_failures += 1
-            if validation_failures > 10:
+            if validation_failures > MAX_VALIDATION_FAILURES:
                 logger.critical("Too many validation failures! HALTING sync.")
                 save_state({"last_sync": datetime.now(timezone.utc).isoformat(),
                            "synced_ids": list(synced_ids), "errors": errors,
@@ -566,7 +582,7 @@ def sync_transactions(simplifi: SimplifiClient, firefly: FireflyClient,
         # Map account
         acct_id = str(txn.get("accountId", ""))
 
-        # Skip investment/loan accounts — balance-only tracking
+        # Skip investment/loan accounts: balance-only tracking
         if acct_id in balance_only_ids:
             skipped += 1
             continue
@@ -641,22 +657,28 @@ def sync_transactions(simplifi: SimplifiClient, firefly: FireflyClient,
             else:
                 errors += 1
                 logger.error(f"  Failed txn {sid} ({payee}): {e}")
-                if errors > 50:
-                    logger.critical("Too many errors! HALTING sync.")
-                    break
         except Exception as e:
             errors += 1
             logger.error(f"  Failed txn {sid}: {e}")
+        if errors > MAX_TXN_ERRORS:
+            logger.critical("Too many errors! HALTING sync.")
+            halted = True
+            break
 
     # Save final state
-    save_state({
+    final = {
         "last_sync": datetime.now(timezone.utc).isoformat(),
         "synced_ids": list(synced_ids),
         "stats": {"created": created, "skipped": skipped, "errors": errors,
                   "validation_failures": validation_failures}
-    })
+    }
+    if halted:
+        final.update({"halted": True, "reason": "too_many_errors"})
+    save_state(final)
 
     logger.info(f"Transactions: {created} created, {skipped} skipped, {errors} errors, {validation_failures} validation failures")
+    return {"created": created, "skipped": skipped, "errors": errors,
+            "validation_failures": validation_failures, "halted": halted}
 
 
 def reconcile_balances(simplifi: SimplifiClient, firefly: FireflyClient,
@@ -669,7 +691,9 @@ def reconcile_balances(simplifi: SimplifiClient, firefly: FireflyClient,
     from missing/extra transactions without touching the transaction history itself.
 
     Reports per-account drift. If any account's drift exceeded alert_threshold before
-    correction, that's returned in the summary so the caller can escalate.
+    correction, that's returned in the summary so the caller can escalate. An account
+    that could not be fetched or corrected is returned in "failures"; the caller
+    exits non-zero for those.
 
     Only reconciles BANK and CREDIT accounts. INVESTMENT/LOAN/REAL_ESTATE are
     balance-only and use a different mechanism.
@@ -698,7 +722,9 @@ def reconcile_balances(simplifi: SimplifiClient, firefly: FireflyClient,
         try:
             acct = firefly.get(f"/accounts/{ff_id}")
         except Exception as e:
-            logger.warning(f"  Could not fetch Firefly account {ff_id}: {e}")
+            stats["failures"].append({"name": f"Firefly account {ff_id}", "drift": None,
+                                      "error": f"could not fetch: {e}"})
+            logger.error(f"  Could not fetch Firefly account {ff_id}: {e}")
             continue
 
         attr = acct["data"]["attributes"]
@@ -789,10 +815,10 @@ def main():
             if not ok:
                 logger.warning("Proceeding with potentially stale data")
         else:
-            logger.info("All institutions already fresh — no wait needed")
+            logger.info("All institutions already fresh: no wait needed")
 
         if args.refresh_only:
-            logger.info("Refresh-only mode — skipping sync")
+            logger.info("Refresh-only mode: skipping sync")
             return
 
     # Init Firefly client
@@ -805,8 +831,14 @@ def main():
 
     # Sync
     category_map = sync_categories(simplifi, firefly, dataset_id)
-    account_map, balance_only_ids = sync_accounts(simplifi, firefly, dataset_id)
-    sync_transactions(simplifi, firefly, dataset_id, account_map, category_map, balance_only_ids)
+    account_map, balance_only_ids, account_failures = sync_accounts(simplifi, firefly, dataset_id)
+    txn_stats = sync_transactions(simplifi, firefly, dataset_id, account_map, category_map, balance_only_ids)
+    if txn_stats["halted"]:
+        # Don't reconcile: correcting opening balances would paper over the
+        # transactions that failed to sync.
+        logger.critical(f"Sync FAILED: halted after {txn_stats['errors']} transaction errors "
+                        f"(limit {MAX_TXN_ERRORS}); reconciliation skipped")
+        sys.exit(1)
 
     # Post-sync reconciliation: correct any residual drift by adjusting opening balances
     recon = reconcile_balances(simplifi, firefly, dataset_id, account_map)
@@ -818,6 +850,15 @@ def main():
         logger.error(f"Reconciliation failures ({len(recon['failures'])} accounts):")
         for a in recon["failures"]:
             logger.error(f"  {a['name']}: {a['error']}")
+
+    problems = []
+    if recon["failures"]:
+        problems.append(f"{len(recon['failures'])} reconciliation failures")
+    if account_failures:
+        problems.append(f"{account_failures} accounts could not be created")
+    if problems:
+        logger.error(f"Sync FAILED: {', '.join(problems)}")
+        sys.exit(1)
 
     logger.info("Sync complete!")
 

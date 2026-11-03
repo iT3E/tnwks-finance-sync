@@ -16,3 +16,6 @@ output/
 logs/
 *.bak*
 *.log
+
+# Household rules for amazon-enrich (a STATE_DIR file)
+amazon_rules.json

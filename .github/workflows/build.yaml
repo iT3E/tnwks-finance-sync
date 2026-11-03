@@ -1,9 +1,10 @@
 ---
 name: "Build"
 
-# On PRs and pushes to main: privacy check, image build, smoke test and the
-# data-file guard. On a v* tag: the same, then push
-# ghcr.io/it3e/tnwks-finance-sync:<version> and :sha-<short>.
+# On PRs and pushes to main: privacy check, image build, smoke test, unit
+# tests (in the image, synthetic data only) and the data-file guard. On a v*
+# tag: the same, then push ghcr.io/it3e/tnwks-finance-sync:<version> and
+# :sha-<short>.
 #
 # The privacy list is the PRIVACY_TERMS Actions secret, copied from tnwks-ops
 # (see bin/privacy-check). Hits print as "term #N: path:line" without the
@@ -112,6 +113,11 @@ jobs:
           if docker run --rm tnwks-finance-sync:ci sync; then
             echo "::error::sync started without SIMPLIFI_CLIENT_ID/SECRET"; exit 1
           fi
+
+      - name: Unit tests
+        run: |
+          docker run --rm -v "$PWD/tests:/tests:ro" --entrypoint python3 \
+            tnwks-finance-sync:ci -m unittest discover -s /tests -v
 
       - name: Data-file guard
         run: bin/image-data-guard tnwks-finance-sync:ci
