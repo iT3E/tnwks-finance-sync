@@ -1,0 +1,52 @@
+---
+# Install once per clone: task precommit:init
+# Run everything:         task precommit:run
+fail_fast: false
+# commit-msg runs the privacy check on the message. `task precommit:init`
+# installs both hook types.
+default_install_hook_types: [pre-commit, commit-msg]
+default_stages: [pre-commit]
+repos:
+  # Secret scanning on staged changes. Config: .betterleaks.toml. The same
+  # scan runs in CI (.github/workflows/secret-scan.yaml), so a clone without
+  # hooks installed is still covered.
+  - repo: https://github.com/betterleaks/betterleaks
+    rev: v1.9.0
+    hooks:
+      - id: betterleaks
+  # Family names and personal emails (bin/privacy-check): the staged files
+  # and your git identity, then the commit message. CI runs the same checks.
+  # This repo's bin/privacy-check reads only $PRIVACY_TERMS, so the hooks
+  # load it from a tnwks-ops checkout (../tnwks-ops or $TNWKS_OPS_DIR) with
+  # sops when it isn't exported. Drop the wrapper once bin/privacy-check has
+  # the same fallback as the other app repos (tnwks-ops
+  # docs/development/app-repos.md).
+  - repo: local
+    hooks:
+      - id: privacy-check
+        name: privacy-check
+        entry: >-
+          bash -c 'if [ -z "${PRIVACY_TERMS:-}" ]; then
+          PRIVACY_TERMS="$(cd "${TNWKS_OPS_DIR:-../tnwks-ops}" && sops -d --extract "[\"terms\"]" .github/privacy-terms.sops.yaml)" || exit 2;
+          export PRIVACY_TERMS; fi; exec bin/privacy-check "$@"' privacy-check --cached
+        language: system
+        pass_filenames: false
+        always_run: true
+      - id: privacy-check-message
+        name: privacy-check (commit message)
+        entry: >-
+          bash -c 'if [ -z "${PRIVACY_TERMS:-}" ]; then
+          PRIVACY_TERMS="$(cd "${TNWKS_OPS_DIR:-../tnwks-ops}" && sops -d --extract "[\"terms\"]" .github/privacy-terms.sops.yaml)" || exit 2;
+          export PRIVACY_TERMS; fi; exec bin/privacy-check "$@"' privacy-check --message
+        language: system
+        stages: [commit-msg]
+        always_run: true
+  # Formatter. Manual for now: the code isn't ruff-formatted yet, and
+  # formatting it is its own PR. Run it on what you touch with
+  #   pre-commit run --hook-stage manual ruff-format --files <files>
+  # and move it to the default stage once the tree is formatted.
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.3
+    hooks:
+      - id: ruff-format
+        stages: [manual]

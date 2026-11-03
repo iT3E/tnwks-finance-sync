@@ -1,69 +1,38 @@
 ---
 name: "Build"
 
-# On PRs and pushes to main: privacy check, image build, smoke test, unit
-# tests (in the image, synthetic data only) and the data-file guard. On a v*
-# tag: the same, then push ghcr.io/it3e/tnwks-finance-sync:<version> and
-# :sha-<short>.
+# PRs, pushes to main and v* tags: image build, smoke test, unit tests (in
+# the image, synthetic data only) and the data-file guard. On a v* tag (by
+# hand, or created by release.yaml, which dispatches this workflow on it
+# because a tag pushed with GITHUB_TOKEN triggers nothing): also re-run the
+# privacy check over the whole history, then push
+# ghcr.io/it3e/tnwks-finance-sync:<version> and :sha-<short>. Nothing else is
+# ever pushed; tnwks-ops pins :<version>@sha256.
 #
-# The privacy list is the PRIVACY_TERMS Actions secret, copied from tnwks-ops
-# (see bin/privacy-check). Hits print as "term #N: path:line" without the
-# matched text.
+# The privacy check for PRs and main is privacy.yaml. The list is the
+# PRIVACY_TERMS Actions secret, copied from tnwks-ops (see bin/privacy-check).
+# Hits print as "term #N: path:line" without the matched text.
 
 on:
   pull_request:
-    # edited: a changed title or body is checked again.
-    types: [opened, synchronize, reopened, edited]
   push:
     branches: ["main"]
     tags: ["v*"]
+  workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+# One run per ref. PR runs cancel each other; main and tag runs queue.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/it3e/tnwks-finance-sync
 
 jobs:
-  privacy:
-    name: privacy
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-
-      - name: Check
-        env:
-          PRIVACY_TERMS: ${{ secrets.PRIVACY_TERMS }}
-          PRIVACY_EXTRA_TEXT: ${{ github.event.pull_request.title }} ${{ github.event.pull_request.user.type != 'Bot' && github.event.pull_request.body || '' }}
-          EVENT: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BEFORE_SHA: ${{ github.event.before }}
-        run: |
-          if [ -z "${PRIVACY_TERMS}" ]; then
-            # Unlike tnwks-ops this repo has no fork PRs, so a missing list is an error.
-            echo "::error::PRIVACY_TERMS is not available to this run"
-            exit 1
-          fi
-          if [ "$EVENT" = "pull_request" ]; then
-            range="${BASE_SHA}..${HEAD_SHA}"
-          elif [ "$REF_TYPE" = "tag" ]; then
-            # A tag push has no useful "before"; check the whole history it ships.
-            range="HEAD"
-          elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            range="HEAD"
-          else
-            range="${BEFORE_SHA}..HEAD"
-          fi
-          bin/privacy-check --commits "$range"
-
   build:
     name: build
-    needs: privacy
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -71,6 +40,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # the tag's privacy check reads every commit
+          fetch-depth: ${{ github.ref_type == 'tag' && '0' || '1' }}
+          persist-credentials: false
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -121,6 +94,17 @@ jobs:
 
       - name: Data-file guard
         run: bin/image-data-guard tnwks-finance-sync:ci
+
+      - name: Privacy check (whole history)
+        if: github.ref_type == 'tag'
+        env:
+          PRIVACY_TERMS: ${{ secrets.PRIVACY_TERMS }}
+        run: |
+          if [ -z "${PRIVACY_TERMS}" ]; then
+            echo "::error::PRIVACY_TERMS is not available to this run"
+            exit 1
+          fi
+          bin/privacy-check --commits HEAD
 
       - name: Log in to GHCR
         if: github.ref_type == 'tag'
