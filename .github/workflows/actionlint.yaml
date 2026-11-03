@@ -20,4 +20,4 @@ jobs:
     name: actionlint
     permissions:
       contents: read
-    uses: iT3E/app-template/.github/workflows/actionlint.yaml@792bc7b69d618236fae43046eef16699af5cba4e # v0.2.0
+    uses: iT3E/app-template/.github/workflows/actionlint.yaml@edb329a2e98b24482fdf96b96c4d3acb40e750fe # v0.2.1
