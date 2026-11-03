@@ -46,6 +46,12 @@ DRIFT_ALERT_THRESHOLD = 100.0
 ALERTMANAGER_TIMEOUT = 10
 # How long a pushed drift alert stays active (Alertmanager resolves it at endsAt).
 DRIFT_ALERT_DURATION = timedelta(hours=6)
+# A broken bank connection is pushed again on every daily run while it stays
+# broken; 26h keeps it firing between runs and lets it resolve the day after
+# the connection recovers.
+BROKEN_CONNECTION_ALERT_DURATION = timedelta(hours=26)
+# A refresh wait timeout happens on one run only.
+REFRESH_TIMEOUT_ALERT_DURATION = timedelta(hours=6)
 
 
 def firefly_token_source() -> Optional[str]:
@@ -188,15 +194,17 @@ class SimplifiClient:
         return None
 
     def get_broken_accounts(self, dataset_id: str) -> list:
-        """(name, status, lastSuccessfulRefreshAt) for bank/credit accounts whose
-        aggregator connection is broken."""
+        """Bank/credit accounts whose aggregator connection is broken, as dicts
+        {"id", "name", "status", "last_ok"} (Simplifi account id and name, the
+        aggregator status, lastSuccessfulRefreshAt)."""
         out = []
         for a in self.get_accounts(dataset_id):
             if a.get("type") not in ("BANK", "CREDIT") or a.get("isNotSynced"):
                 continue
             st = self.broken_agg_status(a)
             if st:
-                out.append((a.get("name"), st, a.get("lastSuccessfulRefreshAt")))
+                out.append({"id": a.get("id"), "name": a.get("name"), "status": st,
+                            "last_ok": a.get("lastSuccessfulRefreshAt")})
         return out
 
     def get_oldest_refresh_time(self, dataset_id: str,
@@ -240,6 +248,8 @@ class SimplifiClient:
 
 # Login IDs that Simplifi reported as already fresh on this run (excluded from wait gate).
 FRESH_LOGIN_IDS: set = set()
+# Counts from the last trigger_all_refreshes (for the refresh timeout alert).
+REFRESH_COUNTS: dict = {"triggered": None, "already_fresh": None}
 
 
 def trigger_all_refreshes(simplifi: SimplifiClient, dataset_id: str):
@@ -272,23 +282,33 @@ def trigger_all_refreshes(simplifi: SimplifiClient, dataset_id: str):
             logger.warning(f"  {name}: refresh failed: {e}")
 
     logger.info(f"Refresh: {triggered} triggered, {already_fresh} already fresh")
+    REFRESH_COUNTS.update(triggered=triggered, already_fresh=already_fresh)
     return triggered
 
 
 def wait_for_refresh(simplifi: SimplifiClient, dataset_id: str,
                      started_at: datetime, timeout_secs: int = 300, poll_secs: int = 15):
-    """Wait until all bank/credit accounts have refreshed after started_at."""
+    """Wait until all bank/credit accounts have refreshed after started_at.
+
+    Broken connections are logged and, with ALERTMANAGER_URL set, pushed as one
+    FinanceBankConnectionBroken alert each. A timeout is logged and pushed as
+    FinanceRefreshTimeout. Both pushes are best effort."""
     deadline = time.time() + timeout_secs
     logger.info(f"Waiting for refreshes to complete (timeout {timeout_secs}s)...")
 
     # Broken connections never refresh; surface them loudly instead of letting
     # them masquerade as a slow refresh.
+    broken = []
     try:
-        for name, status, last_ok in simplifi.get_broken_accounts(dataset_id):
-            logger.warning(f"BROKEN CONNECTION (excluded from wait): {name} "
-                           f"aggStatus={status} last successful refresh {last_ok}")
+        broken = simplifi.get_broken_accounts(dataset_id)
+        for b in broken:
+            logger.warning(f"BROKEN CONNECTION (excluded from wait): {b['name']} "
+                           f"aggStatus={b['status']} last successful refresh {b['last_ok']}")
     except Exception as e:
+        broken = []
         logger.warning(f"Could not check for broken connections: {e}")
+    # Best effort: never changes the exit code.
+    push_broken_connection_alerts(broken)
 
     while time.time() < deadline:
         oldest = simplifi.get_oldest_refresh_time(dataset_id, exclude_login_ids=FRESH_LOGIN_IDS)
@@ -300,6 +320,9 @@ def wait_for_refresh(simplifi: SimplifiClient, dataset_id: str,
         logger.info(f"  Still waiting... oldest refresh: {oldest.isoformat() if oldest else 'unknown'} (timeout in {remaining}s)")
 
     logger.warning(f"Refresh wait timed out after {timeout_secs}s")
+    # Best effort: never changes the exit code.
+    push_refresh_timeout_alert(timeout_secs, REFRESH_COUNTS.get("triggered"),
+                               REFRESH_COUNTS.get("already_fresh"))
     return False
 
 
@@ -789,7 +812,8 @@ def _rfc3339(dt: datetime) -> str:
 
 
 def drift_alert_detail() -> str:
-    """"counts" (default: no account names) or "names" (DRIFT_ALERT_DETAIL=names)."""
+    """"counts" (default: no account names) or "names" (DRIFT_ALERT_DETAIL=names).
+    Despite the name it covers every finance alert: drift, broken connection."""
     value = os.environ.get("DRIFT_ALERT_DETAIL", "").strip().lower()
     if value in ("", "counts"):
         return "counts"
@@ -837,29 +861,165 @@ def build_drift_alert(alerts: list, now: Optional[datetime] = None,
     }]
 
 
-def push_drift_alert(alerts: list) -> bool:
-    """POST the drift alert to $ALERTMANAGER_URL/api/v2/alerts, best effort.
+def connection_id(account_id) -> str:
+    """Stable, non-identifying label for one Simplifi account: the first 10 hex
+    chars of sha256 of its account id (never the name)."""
+    return hashlib.sha256(str(account_id).encode()).hexdigest()[:10]
 
-    Does nothing without ALERTMANAGER_URL or without drifted accounts. One
-    attempt with a 10s timeout; a failure is a WARNING and never raises, since
-    the drift is already corrected. The URL is never logged (it may carry
-    credentials). Returns True only when Alertmanager accepted the alert.
+
+def _parse_ts(ts) -> Optional[datetime]:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except (ValueError, TypeError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def build_broken_connection_alerts(broken: list, now: Optional[datetime] = None,
+                                   detail: str = "counts",
+                                   namespace: Optional[str] = None) -> list:
+    """Alertmanager v2 payload with one FinanceBankConnectionBroken alert per
+    broken account (dicts from SimplifiClient.get_broken_accounts).
+
+    The `connection` label (connection_id of the account id) lets one known
+    dead account be silenced on its own. Account names go only into the
+    description and only with detail="names".
+    """
+    now = now or datetime.now(timezone.utc)
+    out = []
+    for b in broken:
+        last_ok = _parse_ts(b.get("last_ok"))
+        if last_ok:
+            since = last_ok.astimezone(timezone.utc).strftime("%Y-%m-%d")
+            days = max(0, (now - last_ok).days)
+            summary = f"A bank connection in Simplifi is broken (no refresh since {since})"
+            when = f"Last successful refresh {since} ({days} days ago)."
+        else:
+            summary = "A bank connection in Simplifi is broken (no successful refresh on record)"
+            when = "No successful refresh on record."
+        cid = connection_id(b.get("id"))
+        description = (
+            f"Simplifi reports aggStatus={b.get('status')} for a bank or credit account, "
+            f"so it no longer refreshes. {when} The sync leaves it out of the refresh "
+            f"wait and keeps syncing the other accounts. Fix the connection in Simplifi; "
+            f"if the account is closed or no longer used, silence connection={cid}. "
+            f"The finance-sync job log names it (BROKEN CONNECTION lines)."
+        )
+        if detail == "names":
+            description += f" Account: {b.get('name')}."
+        labels = {"alertname": "FinanceBankConnectionBroken", "severity": "warning",
+                  "job": "finance-sync", "connection": cid}
+        if namespace:
+            labels["namespace"] = namespace
+        out.append({
+            "labels": labels,
+            "annotations": {"summary": summary, "description": description},
+            "startsAt": _rfc3339(now),
+            "endsAt": _rfc3339(now + BROKEN_CONNECTION_ALERT_DURATION),
+        })
+    return out
+
+
+def build_refresh_timeout_alert(timeout_secs: int, triggered: Optional[int],
+                                already_fresh: Optional[int],
+                                now: Optional[datetime] = None,
+                                namespace: Optional[str] = None) -> list:
+    """Alertmanager v2 payload (a list with one FinanceRefreshTimeout alert)."""
+    now = now or datetime.now(timezone.utc)
+    t = "unknown" if triggered is None else str(triggered)
+    f = "unknown" if already_fresh is None else str(already_fresh)
+    summary = (f"Simplifi refresh wait timed out after {timeout_secs}s; "
+               f"the sync used potentially stale data")
+    description = (
+        f"The Simplifi to Firefly III sync waited {timeout_secs}s for the bank refresh "
+        f"and gave up, then synced what Simplifi had. Refresh: {t} triggered, "
+        f"{f} already fresh. "
+    )
+    if already_fresh:
+        description += (
+            "Already fresh above 0 matches an old bug: institutions Simplifi answered "
+            "as already fresh were waited on, their refresh time never moved and the "
+            "wait ran out. They should be left out of the wait, so check that this "
+            "has not come back."
+        )
+    else:
+        description += (
+            "With none already fresh this is not the old already-fresh wait bug "
+            "(already fresh above 0 would match it); a bank was slow to refresh."
+        )
+    labels = {"alertname": "FinanceRefreshTimeout", "severity": "warning",
+              "job": "finance-sync"}
+    if namespace:
+        labels["namespace"] = namespace
+    return [{
+        "labels": labels,
+        "annotations": {"summary": summary, "description": description},
+        "startsAt": _rfc3339(now),
+        "endsAt": _rfc3339(now + REFRESH_TIMEOUT_ALERT_DURATION),
+    }]
+
+
+def _alert_namespace() -> Optional[str]:
+    return os.environ.get("POD_NAMESPACE", "").strip() or None
+
+
+def _push_alerts(what: str, build) -> bool:
+    """POST build() to $ALERTMANAGER_URL/api/v2/alerts, best effort.
+
+    Does nothing without ALERTMANAGER_URL. One attempt with a 10s timeout; a
+    failure (including one building the payload) is a WARNING "<what> alert
+    not delivered: ..." and never raises. The URL is never logged (it may
+    carry credentials). Returns True only when Alertmanager accepted it.
     """
     base = os.environ.get("ALERTMANAGER_URL", "").strip().rstrip("/")
-    if not base or not alerts:
+    if not base:
         return False
     try:
-        payload = build_drift_alert(alerts, detail=drift_alert_detail(),
-                                    namespace=os.environ.get("POD_NAMESPACE", "").strip() or None)
+        payload = build()
         r = requests.post(f"{base}/api/v2/alerts", json=payload, timeout=ALERTMANAGER_TIMEOUT)
         if r.status_code >= 400:
-            logger.warning(f"Drift alert not delivered: Alertmanager answered HTTP {r.status_code}")
+            logger.warning(f"{what} alert not delivered: Alertmanager answered HTTP {r.status_code}")
             return False
     except Exception as e:
-        logger.warning(f"Drift alert not delivered: {type(e).__name__}")
+        logger.warning(f"{what} alert not delivered: {type(e).__name__}")
         return False
-    logger.info(f"Drift alert sent to Alertmanager ({len(alerts)} account(s))")
     return True
+
+
+def push_drift_alert(alerts: list) -> bool:
+    """Push the drift alert (see _push_alerts). Nothing without drifted
+    accounts. The drift is already corrected, so a failure is only a WARNING."""
+    if not alerts:
+        return False
+    ok = _push_alerts("Drift", lambda: build_drift_alert(
+        alerts, detail=drift_alert_detail(), namespace=_alert_namespace()))
+    if ok:
+        logger.info(f"Drift alert sent to Alertmanager ({len(alerts)} account(s))")
+    return ok
+
+
+def push_broken_connection_alerts(broken: list) -> bool:
+    """Push one FinanceBankConnectionBroken alert per broken account, in one
+    POST (see _push_alerts). Nothing when no account is broken."""
+    if not broken:
+        return False
+    ok = _push_alerts("Broken connection", lambda: build_broken_connection_alerts(
+        broken, detail=drift_alert_detail(), namespace=_alert_namespace()))
+    if ok:
+        logger.info(f"Broken connection alert sent to Alertmanager ({len(broken)} connection(s))")
+    return ok
+
+
+def push_refresh_timeout_alert(timeout_secs: int, triggered: Optional[int],
+                               already_fresh: Optional[int]) -> bool:
+    """Push the FinanceRefreshTimeout alert (see _push_alerts)."""
+    ok = _push_alerts("Refresh timeout", lambda: build_refresh_timeout_alert(
+        timeout_secs, triggered, already_fresh, namespace=_alert_namespace()))
+    if ok:
+        logger.info("Refresh timeout alert sent to Alertmanager")
+    return ok
 
 
 def main():

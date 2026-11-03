@@ -6,7 +6,9 @@ Container image for two finance jobs that feed Firefly III:
   bank refresh, waits for it, syncs categories, accounts and transactions, then
   reconciles balances. Drift at or above $100 is logged as `ALERT drift ...` and,
   with `ALERTMANAGER_URL` set, pushed to Alertmanager (see
-  [Drift alert](#drift-alert)).
+  [Drift alert](#drift-alert)). Broken bank connections and a refresh wait that
+  times out are pushed the same way (see
+  [Refresh alerts](#refresh-alerts)).
 - `amazon-enrich`: weekly Amazon order enrichment (`amazon/main.py`): scrape the
   last 30 days with full details, match to Firefly transactions, classify items,
   write categories and notes back (`enrich --commit`). Plain HTTP plus TOTP via the
@@ -54,9 +56,9 @@ rotates the Simplifi refresh token, and never calls Amazon.
 | `AMAZON_PASSWORD` | yes (amazon-enrich) | Amazon password. |
 | `AMAZON_OTP_SECRET_KEY` | yes (amazon-enrich) | TOTP secret for Amazon 2FA. |
 | `LLM_PROVIDER`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | no | Optional LLM fallback for `classify`. Without a key, keyword rules only. |
-| `ALERTMANAGER_URL` | no | sync: Alertmanager base URL, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset: no drift alert is pushed (the log lines stay). |
-| `DRIFT_ALERT_DETAIL` | no, default `counts` | sync: `counts` keeps account names out of the drift alert; `names` adds account display names. Any other value logs a warning and means `counts`. |
-| `POD_NAMESPACE` | no | sync: sets the drift alert's `namespace` label (downward API `metadata.namespace`). Unset: no `namespace` label. |
+| `ALERTMANAGER_URL` | no | sync: Alertmanager base URL, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset: no alert is pushed (drift, broken connection or refresh timeout; the log lines stay). |
+| `DRIFT_ALERT_DETAIL` | no, default `counts` | sync: covers every finance alert despite the name (drift and broken connection). `counts` keeps account names out of the alerts; `names` adds account display names to the description (never to labels or the summary). Any other value logs a warning and means `counts`. |
+| `POD_NAMESPACE` | no | sync: sets the alerts' `namespace` label (downward API `metadata.namespace`). Unset: no `namespace` label. |
 | `LOG_LEVEL` | no, default `INFO` | amazon job log level. |
 | `TZ` | no, default `America/Los_Angeles` | Local dates (today's date, future-dated skips). |
 
@@ -121,7 +123,7 @@ the LLM if a key is set. An unreadable or invalid file is an error (exit 1).
 After reconciliation, if any account drifted by $100 or more (the accounts
 logged as `ALERT drift ...`) and `ALERTMANAGER_URL` is set, the sync POSTs one
 alert to `$ALERTMANAGER_URL/api/v2/alerts`. Job failures and staleness are left
-to the cluster's kube-state-metrics alerts; this covers the one problem the sync
+to the cluster's kube-state-metrics alerts; this covers a problem the sync
 fixes on its own and still exits 0 for.
 
 ```json
@@ -156,6 +158,105 @@ fixes on its own and still exits 0 for.
   WARNING and does not change the exit code. The URL is never logged. Success
   logs `Drift alert sent to Alertmanager (N account(s))`.
 
+## Refresh alerts
+
+Two conditions in the refresh wait are neither a failure nor drift, and the
+pod logs are kept only for the last few runs, so the sync pushes them as
+alerts. Both go to `$ALERTMANAGER_URL/api/v2/alerts` exactly like the
+[drift alert](#drift-alert): only with `ALERTMANAGER_URL` set, `namespace` from
+`POD_NAMESPACE`, one attempt, 10s timeout, a failure is a WARNING
+(`Broken connection alert not delivered: ...`,
+`Refresh timeout alert not delivered: ...`) and never changes the exit code.
+The log lines they come from are unchanged.
+
+Both come from the refresh wait, which runs when at least one institution was
+triggered (`Refresh: N triggered, ...` with N > 0). A run where every
+institution answers "already fresh" skips the wait and pushes neither.
+
+### FinanceBankConnectionBroken
+
+One alert per account logged as
+`BROKEN CONNECTION (excluded from wait): <name> aggStatus=... last successful refresh ...`
+(a bank or credit account whose aggregators all report a non-OK status). All of
+a run's broken accounts go in one POST.
+
+```json
+[
+  {
+    "labels": {
+      "alertname": "FinanceBankConnectionBroken",
+      "severity": "warning",
+      "job": "finance-sync",
+      "connection": "717a7366ee",
+      "namespace": "finance"
+    },
+    "annotations": {
+      "summary": "A bank connection in Simplifi is broken (no refresh since 2026-08-26)",
+      "description": "Simplifi reports aggStatus=ACCOUNT_NOT_FOUND for a bank or credit account, so it no longer refreshes. Last successful refresh 2026-08-26 (67 days ago). The sync leaves it out of the refresh wait and keeps syncing the other accounts. Fix the connection in Simplifi; if the account is closed or no longer used, silence connection=717a7366ee. The finance-sync job log names it (BROKEN CONNECTION lines)."
+    },
+    "startsAt": "2026-11-02T14:00:00Z",
+    "endsAt": "2026-11-03T16:00:00Z"
+  }
+]
+```
+
+(Example values: `connection` here is the hash of the made-up id
+`example-account-id-1`.)
+
+- `connection` is the first 10 hex characters of sha256 of the Simplifi
+  **account id** (`python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:10])' <id>`).
+  It stays the same across runs and renames, and does not identify the account
+  by itself.
+- `endsAt` is 26 hours after the run, so while the account stays broken each
+  daily run keeps the alert firing, and it resolves on its own the day after the
+  connection recovers (the first run that no longer pushes it).
+- No account or institution names by default. With `DRIFT_ALERT_DETAIL=names`
+  the description ends with `Account: <name>.` Names never go in labels or the
+  summary. The job log names the account either way.
+- Success logs `Broken connection alert sent to Alertmanager (N connection(s))`.
+
+A known-dead account (closed, or a connection you do not plan to fix) can be
+silenced on its own, so a newly broken one still alerts:
+
+```
+amtool silence add alertname=FinanceBankConnectionBroken connection=717a7366ee \
+  --duration=8760h --comment="closed account, not reconnecting"
+```
+
+Or in the Alertmanager UI: open the alert, choose Silence, keep the
+`alertname` and `connection` matchers, drop the others. Do not silence on
+`alertname` alone, which would hide every broken connection.
+
+### FinanceRefreshTimeout
+
+One alert when the wait logs `Refresh wait timed out after <N>s` (the sync then
+logs `Proceeding with potentially stale data` and carries on).
+
+```json
+[
+  {
+    "labels": {
+      "alertname": "FinanceRefreshTimeout",
+      "severity": "warning",
+      "job": "finance-sync",
+      "namespace": "finance"
+    },
+    "annotations": {
+      "summary": "Simplifi refresh wait timed out after 300s; the sync used potentially stale data",
+      "description": "The Simplifi to Firefly III sync waited 300s for the bank refresh and gave up, then synced what Simplifi had. Refresh: 9 triggered, 2 already fresh. Already fresh above 0 matches an old bug: institutions Simplifi answered as already fresh were waited on, their refresh time never moved and the wait ran out. They should be left out of the wait, so check that this has not come back."
+    },
+    "startsAt": "2026-11-02T14:00:00Z",
+    "endsAt": "2026-11-02T20:00:00Z"
+  }
+]
+```
+
+- The counts are the run's `Refresh: N triggered, M already fresh`. With 0
+  already fresh the description says instead that this is not the old bug and a
+  bank was slow to refresh.
+- The alert resolves on its own 6 hours after `startsAt`.
+- Success logs `Refresh timeout alert sent to Alertmanager`.
+
 ## Exit codes
 
 Non-zero means the run failed and needs a look (a Kubernetes Job failure).
@@ -174,7 +275,8 @@ Everything else the jobs tolerate exits 0 and is only logged.
 | `sync` | 0 | Up to 10 schema validation failures (skipped). |
 | `sync` | 0 | Drift corrected, including `ALERT drift ...` (at or above $100). The sync pushes the [drift alert](#drift-alert) itself. |
 | `sync` | unchanged | The drift alert POST failing (`Drift alert not delivered: ...` warning). |
-| `sync` | 0 | Refresh wait timed out (`Proceeding with potentially stale data`), a refresh trigger failing for one institution, or a `BROKEN CONNECTION` account. |
+| `sync` | 0 | Refresh wait timed out (`Proceeding with potentially stale data`), a refresh trigger failing for one institution, or a `BROKEN CONNECTION` account. The sync pushes the [refresh alerts](#refresh-alerts) for the timeout and broken connections itself. |
+| `sync` | unchanged | A refresh alert POST failing (`Broken connection alert not delivered: ...`, `Refresh timeout alert not delivered: ...` warnings). |
 | `amazon-enrich` | step's code | Stops at the first failing step and exits with its code. |
 | `amazon-enrich` | 1 | scrape: Amazon login failing, or `AMAZON_USERNAME` or `AMAZON_PASSWORD` missing. |
 | `amazon-enrich` | 1 | scrape: fetching the order history or the transaction list failing (`Failed to fetch orders`, `Failed to fetch transactions`, then `Scrape FAILED`). The other fetch still runs and is stored first. |
@@ -199,8 +301,8 @@ Everything else the jobs tolerate exits 0 and is only logged.
 - Tests: `tests/` (unittest, synthetic data only; pytest collects them too), run
   in the built image by CI:
   `docker run --rm -v "$PWD/tests:/tests:ro" --entrypoint python3 IMAGE -m unittest discover -s /tests -v`.
-  `tests/test_drift_alert.py` stands up a local stub HTTP server for
-  Alertmanager; nothing real is called.
+  `tests/test_drift_alert.py` and `tests/test_refresh_alerts.py` stand up a
+  local stub HTTP server for Alertmanager; nothing real is called.
   `tests/test_rules_equivalence.py` is local only: with `ORIGINAL_AMAZON_DIR` (the
   old host code) and `AMAZON_RULES_FILE` (mount both) it checks that the rules
   file reproduces the old hard-coded rules and results exactly, printing only
