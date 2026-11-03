@@ -1,7 +1,12 @@
 ---
 version: "3"
 
-# Same task names as tnwks-ops where they overlap (precommit:*, privacy:*).
+# Managed by Copier from https://github.com/iT3E/app-template. Same task
+# names as tnwks-ops where they overlap (precommit:*, privacy:*).
+
+vars:
+  # renovate: datasource=docker depName=postgres
+  POSTGRES_VERSION: "18"
 
 tasks:
   default:
@@ -11,9 +16,7 @@ tasks:
   precommit:init:
     desc: Install the git hooks (pre-commit and commit-msg) in this clone
     cmds:
-      - pre-commit install --install-hooks
-      # The privacy hooks refuse every commit if the denylist can't load.
-      - pre-commit run privacy-check --all-files
+      - bin/install-hooks
 
   precommit:run:
     desc: Run every hook on every file
@@ -22,11 +25,8 @@ tasks:
 
   privacy:check:
     desc: Check tracked files and paths against the privacy denylist
-    vars:
-      OPS: '{{.TNWKS_OPS_DIR | default "../tnwks-ops"}}'
     cmds:
-      # bin/privacy-check here reads only $PRIVACY_TERMS.
-      - PRIVACY_TERMS="${PRIVACY_TERMS:-$(cd "{{.OPS}}" && sops -d --extract '["terms"]' .github/privacy-terms.sops.yaml)}" bin/privacy-check {{.CLI_ARGS}}
+      - bin/privacy-check {{.CLI_ARGS}}
 
   privacy:sync:
     desc: Copy the denylist from a tnwks-ops checkout into this repo's PRIVACY_TERMS Actions secret
@@ -41,22 +41,27 @@ tasks:
     cmds:
       - changie new
 
+  template:update:
+    desc: Update the Copier-managed files to the latest app-template release (task template:update -- --vcs-ref vX.Y.Z for another)
+    cmds:
+      - copier update --skip-answered --defaults {{.CLI_ARGS}}
+
+  test:
+    desc: The checks CI runs (compileall, the image tests)
+    cmds:
+      - python3 -m compileall -q -x '/(\.git|\.venv|node_modules)/' .
+      - docker build -t app-test:dev .
+      # A throwaway Postgres on 127.0.0.1:55432, like CI's service on 5432.
+      - docker rm -f app-test-pg >/dev/null 2>&1 || true
+      - docker run -d --name app-test-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:{{.POSTGRES_VERSION}}
+      - defer: docker rm -f app-test-pg >/dev/null
+      - until docker exec app-test-pg pg_isready -q -h 127.0.0.1; do sleep 1; done
+      - |
+        export IMAGE_REF=app-test:dev
+        export TEST_POSTGRES_URL="postgresql://postgres@127.0.0.1:55432/postgres?sslmode=disable"
+        bin/image-test "$IMAGE_REF"
+
   format:
     desc: ruff format the given files (task format -- FILES); manual until the tree is formatted
     cmds:
       - pre-commit run --hook-stage manual ruff-format --files {{.CLI_ARGS}}
-
-  test:
-    desc: Build the image and run the unit tests in it against a throwaway Postgres 18, like CI
-    cmds:
-      - docker build -t tnwks-finance-sync:dev .
-      - docker rm -f finance-sync-test-pg >/dev/null 2>&1 || true
-      - docker run -d --name finance-sync-test-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:18
-      - defer: docker rm -f finance-sync-test-pg >/dev/null
-      - until docker exec finance-sync-test-pg pg_isready -q -h 127.0.0.1; do sleep 1; done
-      - >-
-        docker run --rm --network host -v "{{.ROOT_DIR}}/tests:/tests:ro"
-        -e TEST_DATABASE_URL="postgresql://postgres@127.0.0.1:55432/postgres?sslmode=disable"
-        -e FINANCE_SYNC_REQUIRE_PG=1
-        --entrypoint python3 tnwks-finance-sync:dev -m unittest discover -s /tests -v
-      - bin/image-data-guard tnwks-finance-sync:dev

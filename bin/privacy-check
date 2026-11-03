@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fail if any denylisted term (family names, personal emails) appears in the
-# repo, a commit or a GitHub text. Copied from tnwks-ops bin/privacy-check
-# (same logic; keep the two in step). The image built from this repo is
+# repo, a commit or a GitHub text. Managed by Copier from
+# https://github.com/iT3E/app-template; same matching as tnwks-ops
+# bin/privacy-check (keep the two in step). Images built from app repos are
 # public, so nothing personal may land here.
 #
 #   bin/privacy-check                 # tracked files (working tree) + paths
@@ -10,12 +11,11 @@
 #   bin/privacy-check --message FILE  # a commit message only (commit-msg hook)
 #   bin/privacy-check --text          # stdin only (a PR body or comment you're about to post)
 #
-# Terms come from $PRIVACY_TERMS (CI: the PRIVACY_TERMS Actions secret). The
-# list is owned by tnwks-ops (.github/privacy-terms.sops.yaml); refresh this
-# repo's secret from a tnwks-ops checkout with
-#   sops -d --extract '["terms"]' .github/privacy-terms.sops.yaml | gh secret set PRIVACY_TERMS -R iT3E/tnwks-finance-sync
-# This repo has no SOPS file, so locally export PRIVACY_TERMS first, or run
-# tnwks-ops' own bin/privacy-check --text on the content.
+# Terms come from $PRIVACY_TERMS (CI: the PRIVACY_TERMS Actions secret), or
+# else from a tnwks-ops checkout: $TNWKS_OPS_DIR, default ../tnwks-ops next
+# to this repo, decrypted with sops (.github/privacy-terms.sops.yaml there,
+# `terms`). The list is owned by tnwks-ops; refresh this repo's secret with
+# `task privacy:sync`.
 #
 # Matching is case-insensitive. A term with "@" or "." matches anywhere. Any
 # other term matches as a word: no letter directly before it, and no letter
@@ -69,7 +69,12 @@ fi
 if [[ -n "${PRIVACY_TERMS:-}" ]]; then
   raw="${PRIVACY_TERMS}"
 else
-  raw="$(sops -d --extract '["terms"]' "${terms_file}")"
+  ops="${TNWKS_OPS_DIR:-../tnwks-ops}"
+  if [[ ! -f "${ops}/${terms_file}" ]]; then
+    echo "privacy-check: no terms. Export PRIVACY_TERMS, or set TNWKS_OPS_DIR to a tnwks-ops checkout (looked for ${ops}/${terms_file})" >&2
+    exit 2
+  fi
+  raw="$(cd "${ops}" && sops -d --extract '["terms"]' "${terms_file}")"
 fi
 mapfile -t terms < <(tr -d '\r' <<<"${raw}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | grep -v -e '^$' -e '^#' || true)
 ((${#terms[@]})) || { echo "privacy-check: no terms loaded" >&2; exit 2; }

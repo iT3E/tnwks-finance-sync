@@ -12,7 +12,7 @@ area/github:
       - any-glob-to-any-file: ".github/**"
 area/python:
   - changed-files:
-      - any-glob-to-any-file: ["**/*.py", "**/requirements*.txt", "constraints.txt"]
+      - any-glob-to-any-file: ["**/*.py", "**/requirements*.txt", "constraints.txt", "pyproject.toml"]
 area/tests:
   - changed-files:
       - any-glob-to-any-file: "tests/**"

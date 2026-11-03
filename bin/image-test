@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# The image tests: what CI runs on the built image before any push
+# (build.yaml, image job, test-command) and what `task test` runs locally.
+# Smoke-test the commands, run the unit tests inside the image against a
+# throwaway Postgres (synthetic data only), then check the image for state
+# or secret files (bin/image-data-guard).
+#
+#   bin/image-test IMAGE
+#
+# Needs TEST_POSTGRES_URL: CI's Postgres service (127.0.0.1:5432) or the
+# container `task test` starts (127.0.0.1:55432). The containers reach it
+# with --network host. The tests create a database per test class, owned by
+# a plain role, and drop it afterwards.
+set -euo pipefail
+
+image="${1:?usage: image-test IMAGE}"
+pg="${TEST_POSTGRES_URL:?image-test: TEST_POSTGRES_URL is not set (CI sets it; task test starts a Postgres)}"
+cd "$(git rev-parse --show-toplevel)"
+
+echo "::group::Smoke test"
+docker run --rm "${image}" --help
+docker run --rm "${image}" sync --help
+docker run --rm "${image}" amazon-enrich --help
+docker run --rm "${image}" selfcheck --help
+docker run --rm "${image}" import-state --help
+docker run --rm "${image}" export-state --help
+test "$(docker run --rm --entrypoint id "${image}" -u)" = "1000"
+# The sync must refuse to start without its credentials (exit 2), and
+# without DATABASE_URL.
+rc=0; docker run --rm "${image}" sync || rc=$?
+if [ "${rc}" -ne 2 ]; then
+  echo "::error::sync without SIMPLIFI_CLIENT_ID/SECRET exited ${rc}, expected 2"; exit 1
+fi
+rc=0; docker run --rm -e SIMPLIFI_CLIENT_ID=x -e SIMPLIFI_CLIENT_SECRET=x -e FIREFLY_TOKEN=x \
+  "${image}" sync || rc=$?
+if [ "${rc}" -ne 2 ]; then
+  echo "::error::sync without DATABASE_URL exited ${rc}, expected 2"; exit 1
+fi
+# selfcheck fails against a Postgres without state.
+if docker run --rm --network host -e FIREFLY_TOKEN=x -e DATABASE_URL="${pg}" \
+    "${image}" selfcheck; then
+  echo "::error::selfcheck passed without any state"; exit 1
+fi
+echo "::endgroup::"
+
+# FINANCE_SYNC_REQUIRE_PG: a missing database fails the Postgres tests
+# instead of skipping them. selfcheck pass/fail, import and export round
+# trips, token durability and the v0.1.3 equivalence tests are among them.
+echo "::group::Unit tests"
+docker run --rm --network host -v "${PWD}/tests:/tests:ro" \
+  -e TEST_DATABASE_URL="${pg}" \
+  -e FINANCE_SYNC_REQUIRE_PG=1 \
+  --entrypoint python3 "${image}" -m unittest discover -s /tests -v
+echo "::endgroup::"
+
+echo "::group::Data-file guard"
+bin/image-data-guard "${image}"
+echo "::endgroup::"

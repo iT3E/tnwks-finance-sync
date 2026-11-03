@@ -410,7 +410,7 @@ Everything else the jobs tolerate exits 0 and is only logged.
   `amazon_rules.json` or `cookies.json` outside site-packages.
 - Tests: `tests/` (unittest, synthetic data only; pytest collects them too), run
   in the built image by CI against a throwaway `postgres:18` service container
-  (`task test` does the same locally with docker):
+  (`task test` does the same locally with docker; both run `bin/image-test`):
   `docker run --rm --network host -v "$PWD/tests:/tests:ro" -e TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres?sslmode=disable -e FINANCE_SYNC_REQUIRE_PG=1 --entrypoint python3 IMAGE -m unittest discover -s /tests -v`.
   `TEST_DATABASE_URL` is an admin connection; each test class gets a fresh
   database owned by a plain role and drops it afterwards. Without it the
@@ -440,5 +440,27 @@ Everything else the jobs tolerate exits 0 and is only logged.
     `REAL_STATE_AMAZON_DB`, `REAL_STATE_RULES`: copies of the real state go
     through import and export into a throwaway Postgres and come back
     identical). Both print counts and hashes only.
-- `bin/privacy-check` is a copy of the tnwks-ops script; the term list is the
-  `PRIVACY_TERMS` Actions secret, synced from tnwks-ops.
+- `bin/image-test IMAGE`: the image tests CI runs before any push (smoke
+  tests, the unit tests against `$TEST_POSTGRES_URL`, the data-file guard).
+- `bin/privacy-check` comes from app-template (same matching as tnwks-ops);
+  the term list is the `PRIVACY_TERMS` Actions secret, synced from
+  tnwks-ops (`task privacy:sync`).
+
+## Workflow
+
+This repo follows the app-repo standard in
+[iT3E/app-template](https://github.com/iT3E/app-template); `AGENTS.md` has
+the short version.
+
+- Changes go through PRs, never straight to `main`. Merge only when every
+  check is green (`gh-merge-safe.sh <pr> iT3E/tnwks-finance-sync`).
+- `task precommit:init` installs the hooks: betterleaks and the privacy
+  denylist (staged files, git identity, commit message). ruff format is a
+  manual hook (`task format -- FILES`) until the tree is formatted.
+- Each PR adds a Changie fragment (`changie new`) or carries the
+  `skip-changelog` label. Merging fragments cuts a release (`vX.Y.Z` tag,
+  GitHub Release, image `:X.Y.Z`); `main` itself pushes no image.
+- Renovate keeps Python packages, the base image (pinned by digest),
+  Actions and hooks current. Patch, digest and non-0.x minor updates merge
+  themselves once CI is green; majors and Python image minors wait for
+  review. Template releases arrive as their own `renovate/template` PRs.
