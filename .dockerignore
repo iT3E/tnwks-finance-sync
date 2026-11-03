@@ -4,6 +4,8 @@
 !entrypoint.sh
 !sync_bridge.py
 !selfcheck.py
+!pgstate.py
+!statefiles.py
 !constraints.txt
 !amazon/requirements.txt
 !amazon/main.py

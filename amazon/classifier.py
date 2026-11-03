@@ -1,8 +1,8 @@
 """Category Classifier: classifies Amazon items into Firefly III spending categories.
 
 Tier 1: Keyword/rule-based matching against the category_keywords of the rules
-        file (config.get_rules(), $STATE_DIR/amazon_rules.json)
-Tier 2: LLM fallback (Anthropic or OpenAI) with SQLite caching
+        file (config.get_rules(), the amazon.rules row in Postgres)
+Tier 2: LLM fallback (Anthropic or OpenAI) with caching in Postgres (category_cache)
 """
 
 import hashlib
@@ -167,7 +167,7 @@ def run_classifier(use_llm: bool = True) -> dict:
                 # Check cache first
                 cached = db.get_cached_category(conn, thash)
                 if cached:
-                    conn.execute("UPDATE items SET category = ? WHERE id = ?", (cached, item["id"]))
+                    db.set_item_category(conn, item["id"], cached)
                     results["cached"] += 1
                     continue
 
@@ -175,7 +175,7 @@ def run_classifier(use_llm: bool = True) -> dict:
                 category = _classify_by_keyword(title)
                 if category:
                     db.cache_category(conn, thash, title, category, source="keyword")
-                    conn.execute("UPDATE items SET category = ? WHERE id = ?", (category, item["id"]))
+                    db.set_item_category(conn, item["id"], category)
                     results["keyword"] += 1
                     logger.debug("Keyword classified '%s' -> %s", title[:60], category)
                     continue
@@ -185,7 +185,7 @@ def run_classifier(use_llm: bool = True) -> dict:
                     category = _classify_by_llm(title, valid_categories)
                     if category and category in valid_categories:
                         db.cache_category(conn, thash, title, category, source="llm")
-                        conn.execute("UPDATE items SET category = ? WHERE id = ?", (category, item["id"]))
+                        db.set_item_category(conn, item["id"], category)
                         results["llm"] += 1
                         logger.debug("LLM classified '%s' -> %s", title[:60], category)
                         continue
@@ -197,7 +197,7 @@ def run_classifier(use_llm: bool = True) -> dict:
                             logger.warning("LLM returned invalid category '%s' for '%s', defaulting to the fallback category",
                                            category, title[:60])
                             db.cache_category(conn, thash, title, fallback, source="llm")
-                            conn.execute("UPDATE items SET category = ? WHERE id = ?", (fallback, item["id"]))
+                            db.set_item_category(conn, item["id"], fallback)
                             results["llm"] += 1
                             continue
                         logger.warning("LLM returned invalid category '%s' for '%s' and no fallback category is set",

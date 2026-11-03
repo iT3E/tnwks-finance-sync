@@ -15,11 +15,20 @@ Commands:
                          (run "sync --help" for the sync options)
   amazon-enrich          Amazon order enrichment: scrape (last 30 days, full details),
                          match, classify, enrich --commit
-  selfcheck [--job JOB]  Check env, STATE_DIR, state files and Firefly connectivity.
+  selfcheck [--job JOB] [--files]
+                         Check env, the Postgres state and Firefly connectivity
+                         (--files: the v0.1.3 state files under STATE_DIR instead).
                          Never calls Simplifi or Amazon. Run "selfcheck --help".
-  amazon [ARGS...]       Run the amazon CLI (main.py) directly, e.g. "amazon status"
+  import-state [--replace] [--verify-only]
+                         Load the v0.1.3 state files from STATE_DIR into Postgres in
+                         one transaction and verify counts and hashes per table.
+  export-state [--replace]
+                         Write the Postgres state back to the v0.1.3 state files in
+                         STATE_DIR (rollback) and verify them.
+  amazon [ARGS...]       Run the amazon CLI (main.py) directly, e.g. "amazon status",
+                         "amazon rules-load FILE"
 
-State lives under STATE_DIR (default /state). See README.md for the env contract.
+State lives in Postgres (DATABASE_URL). See README.md for the env contract.
 EOF
 }
 
@@ -34,8 +43,8 @@ Runs the weekly Amazon enrichment pipeline, stopping at the first failing step:
   main.py enrich --commit
 
 Takes no arguments. Needs AMAZON_USERNAME, AMAZON_PASSWORD, AMAZON_OTP_SECRET_KEY,
-FIREFLY_TOKEN (or FIREFLY_TOKEN_FILE) and a writable STATE_DIR. Classification
-rules come from STATE_DIR/amazon_rules.json (or AMAZON_RULES_FILE); without it
+FIREFLY_TOKEN (or FIREFLY_TOKEN_FILE) and DATABASE_URL. Classification rules
+come from Postgres (amazon.rules, see "amazon rules-load"); without them
 nothing is classified by keyword.
 Exits with the failing step's exit code.
 EOF
@@ -74,6 +83,12 @@ case "$cmd" in
     ;;
   selfcheck)
     exec "$PY" "${APP_DIR}/selfcheck.py" "$@"
+    ;;
+  import-state)
+    exec "$PY" "${APP_DIR}/statefiles.py" import "$@"
+    ;;
+  export-state)
+    exec "$PY" "${APP_DIR}/statefiles.py" export "$@"
     ;;
   amazon)
     exec "$PY" "${APP_DIR}/amazon/main.py" "$@"

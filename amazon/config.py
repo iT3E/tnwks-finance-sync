@@ -3,16 +3,25 @@
 import json
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import Optional
 
-# --- Paths ---
-# All state lives under one base dir, STATE_DIR (default /state). Logs go to
-# stdout only.
+# pgstate (the Postgres state shared with the sync) sits one level up, in the
+# app dir.
+_APP_DIR = str(Path(__file__).resolve().parent.parent)
+if _APP_DIR not in sys.path:
+    sys.path.append(_APP_DIR)
+
+# --- State ---
+# All state lives in Postgres (DATABASE_URL): the order database (schema
+# amazon), the rules (amazon.rules) and the amazon-orders cookie jar
+# (amazon.session, written to a temp dir under /tmp for each scrape). Logs go
+# to stdout only.
+#
+# The v0.1.3 state file paths, used only by import-state and export-state:
 STATE_DIR = Path(os.getenv("STATE_DIR", "/state"))
 DB_PATH = Path(os.getenv("AMAZON_DB_PATH", str(STATE_DIR / "amazon_orders.db")))
-# amazon-orders library files: debug output dir, and its config.yml + cookie jar
-# (kept so a logged-in session survives between runs).
 OUTPUT_DIR = Path(os.getenv("AMAZON_OUTPUT_DIR", str(STATE_DIR / "amazon-output")))
 AMAZONORDERS_CONFIG_DIR = Path(os.getenv("AMAZONORDERS_CONFIG_DIR", str(STATE_DIR / "amazonorders")))
 
@@ -50,14 +59,17 @@ AMAZON_OTP_SECRET_VAR = "AMAZON_OTP_SECRET_KEY"
 MATCH_DATE_WINDOW_DAYS = 3
 MATCH_AMOUNT_TOLERANCE = 0.0  # exact match by default
 
-# --- Classification and matching rules (data file, not code) ---
+# --- Classification and matching rules (data, not code) ---
 # The keyword rules, the LLM fallback category and the Amazon-transaction
-# match rules are household data, so they live in a JSON file under STATE_DIR
-# (override: AMAZON_RULES_FILE) and are loaded on first use. See README.md for
-# the format. Without the file the job logs a warning and runs with the
-# generic defaults below: no keyword rules (items stay unclassified unless an
-# LLM key is set), no fallback category, and Firefly transactions count as
-# Amazon only when the description or destination mentions "amazon" or "amzn".
+# match rules are household data, so they live in Postgres (amazon.rules: the
+# amazon_rules.json document, verbatim) and are loaded on first use. See
+# README.md for the format; "amazon rules-load FILE" stores a new version.
+# Without the row the job logs a warning and runs with the generic defaults
+# below: no keyword rules (items stay unclassified unless an LLM key is set),
+# no fallback category, and Firefly transactions count as Amazon only when
+# the description or destination mentions "amazon" or "amzn". The rules file
+# (AMAZON_RULES_FILE, else $STATE_DIR/amazon_rules.json) is read only by
+# import-state, selfcheck --files and rules-load.
 RULES_FILE_ENV = "AMAZON_RULES_FILE"
 RULES_FILE_NAME = "amazon_rules.json"
 
@@ -87,7 +99,8 @@ class RulesError(RuntimeError):
 
 
 def rules_path() -> Path:
-    """Path of the rules file: AMAZON_RULES_FILE, else $STATE_DIR/amazon_rules.json."""
+    """Path of the v0.1.3 rules file: AMAZON_RULES_FILE, else
+    $STATE_DIR/amazon_rules.json (import-state, export-state, selfcheck --files)."""
     override = os.getenv(RULES_FILE_ENV, "").strip()
     if override:
         return Path(override)
@@ -144,10 +157,13 @@ def parse_rules(data, source: str = "rules") -> dict:
 
 
 def load_rules(path: Optional[Path] = None) -> dict:
-    """Read and validate the rules file. A missing file gives the defaults and
-    a warning; an unreadable or invalid file raises RulesError. Logs counts
-    only, never the rules themselves."""
-    path = Path(path) if path else rules_path()
+    """Read and validate the rules: from the file at path when given, else
+    from Postgres (amazon.rules). Missing rules give the defaults and a
+    warning; unreadable or invalid rules raise RulesError. Logs counts only,
+    never the rules themselves."""
+    if path is None:
+        return _load_rules_db()
+    path = Path(path)
     log = logging.getLogger("config")
     if not path.is_file():
         log.warning("Amazon rules file %s not found: using the empty defaults "
@@ -163,16 +179,50 @@ def load_rules(path: Optional[Path] = None) -> dict:
         raise RulesError(f"Amazon rules file {path} could not be read: {type(e).__name__}: {e}") from None
     rules = parse_rules(data, str(path))
     rules["source"] = str(path)
+    _log_loaded(rules, f"Amazon rules file {path}", str(path))
+    return rules
+
+
+RULES_DB_SOURCE = "postgres:amazon.rules"
+
+
+def parse_rules_text(text: str, source: str) -> dict:
+    """parse_rules for a JSON document given as text (RulesError if it is not JSON)."""
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise RulesError(f"{source} could not be read: {type(e).__name__}: {e}") from None
+    return parse_rules(data, source)
+
+
+def _load_rules_db() -> dict:
+    import pgstate
+    log = logging.getLogger("config")
+    text = pgstate.load_rules_text()
+    if text is None:
+        log.warning("Amazon rules not found in Postgres (amazon.rules): using the empty defaults "
+                    "(no keyword rules, no fallback category). Load them with "
+                    "'amazon rules-load FILE' or import-state.")
+        rules = parse_rules({}, RULES_DB_SOURCE)
+        rules["source"] = None
+        return rules
+    rules = parse_rules_text(text, RULES_DB_SOURCE)
+    rules["source"] = RULES_DB_SOURCE
+    _log_loaded(rules, "Amazon rules in Postgres", "Postgres (amazon.rules)")
+    return rules
+
+
+def _log_loaded(rules: dict, what: str, where: str):
+    log = logging.getLogger("config")
     if rules["unknown_keys"]:
-        log.warning("Amazon rules file %s: ignoring unknown keys %s", path, ", ".join(rules["unknown_keys"]))
+        log.warning("%s: ignoring unknown keys %s", what, ", ".join(rules["unknown_keys"]))
     m = rules["amazon_transaction_match"]
     log.info("Loaded Amazon rules from %s: %d keyword rules, %d categories, fallback category %s, "
              "match keywords %d description / %d destination / %d category names",
-             path, len(rules["category_keywords"]),
+             where, len(rules["category_keywords"]),
              len({c for _, c in rules["category_keywords"]}),
              "set" if rules["llm_fallback_category"] else "unset",
              len(m["description_keywords"]), len(m["destination_keywords"]), len(m["category_names"]))
-    return rules
 
 
 _RULES: Optional[dict] = None

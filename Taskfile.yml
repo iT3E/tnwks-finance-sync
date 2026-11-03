@@ -47,8 +47,16 @@ tasks:
       - pre-commit run --hook-stage manual ruff-format --files {{.CLI_ARGS}}
 
   test:
-    desc: Build the image and run the unit tests in it, like CI
+    desc: Build the image and run the unit tests in it against a throwaway Postgres 18, like CI
     cmds:
       - docker build -t tnwks-finance-sync:dev .
-      - docker run --rm -v "{{.ROOT_DIR}}/tests:/tests:ro" --entrypoint python3 tnwks-finance-sync:dev -m unittest discover -s /tests -v
+      - docker rm -f finance-sync-test-pg >/dev/null 2>&1 || true
+      - docker run -d --name finance-sync-test-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55432:5432 postgres:18
+      - defer: docker rm -f finance-sync-test-pg >/dev/null
+      - until docker exec finance-sync-test-pg pg_isready -q -h 127.0.0.1; do sleep 1; done
+      - >-
+        docker run --rm --network host -v "{{.ROOT_DIR}}/tests:/tests:ro"
+        -e TEST_DATABASE_URL="postgresql://postgres@127.0.0.1:55432/postgres?sslmode=disable"
+        -e FINANCE_SYNC_REQUIRE_PG=1
+        --entrypoint python3 tnwks-finance-sync:dev -m unittest discover -s /tests -v
       - bin/image-data-guard tnwks-finance-sync:dev

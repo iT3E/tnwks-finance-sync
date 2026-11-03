@@ -5,6 +5,8 @@ which is in git, CI or the image. Skipped unless both are set:
 
     ORIGINAL_AMAZON_DIR  dir with the old classifier.py, config.py, db.py, matcher.py
     AMAZON_RULES_FILE    the rules file extracted from them
+    TEST_DATABASE_URL    a throwaway Postgres (the new code reads the rules
+                         from amazon.rules; the file is loaded into it)
 
 Checks that the effective rules equal the old constants, and that the old
 and the new code give identical results on synthetic inputs generated from
@@ -25,6 +27,7 @@ import unittest
 from pathlib import Path
 
 import _env
+import _pg
 
 ORIG = os.environ.get("ORIGINAL_AMAZON_DIR", "").strip()
 RULES = os.environ.get("AMAZON_RULES_FILE", "").strip()
@@ -108,7 +111,8 @@ def synthetic_inputs(rules: dict) -> dict:
     }
 
 
-@unittest.skipUnless(ORIG and RULES, "set ORIGINAL_AMAZON_DIR and AMAZON_RULES_FILE (local only)")
+@unittest.skipUnless(ORIG and RULES and _pg.ADMIN_URL,
+                     "set ORIGINAL_AMAZON_DIR, AMAZON_RULES_FILE and TEST_DATABASE_URL (local only)")
 class TestRulesEquivalence(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -146,9 +150,19 @@ class TestRulesEquivalence(unittest.TestCase):
             for f in ORIG_FILES:
                 shutil.copy(Path(ORIG) / f, orig_copy / f)
             env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
-            orig_env = {k: v for k, v in env.items() if k != "AMAZON_RULES_FILE"}
+            orig_env = {k: v for k, v in env.items() if k not in ("AMAZON_RULES_FILE", "DATABASE_URL")}
+            # The new code reads the rules from Postgres: load the file into
+            # a throwaway database (rules-load stores it verbatim).
+            import pgstate
+            db_name, db_url = _pg.create_database()
+            self.addCleanup(_pg.drop_database, db_name)
+            with pgstate.connect(db_url) as c:
+                pgstate.migrate(c)
+                pgstate.save_rules_text(Path(RULES).read_text(encoding="utf-8"), c)
+            new_env = dict(env, DATABASE_URL=db_url)
+            new_env.pop("AMAZON_RULES_FILE", None)
             results = {}
-            for name, code_dir, e in (("original", orig_copy, orig_env), ("new", _env.AMAZON_DIR, env)):
+            for name, code_dir, e in (("original", orig_copy, orig_env), ("new", _env.AMAZON_DIR, new_env)):
                 p = subprocess.run([sys.executable, str(HARNESS), str(code_dir)], input=json.dumps(inputs),
                                    capture_output=True, text=True, env=e, cwd=tmp)
                 self.assertTrue(p.returncode == 0, f"{name} harness failed (exit {p.returncode})")

@@ -37,7 +37,7 @@ if "FINANCE_SYNC_TEST_STATE" not in os.environ:
                 "SYNC_STATE_FILE", "ACCOUNT_MAP_FILE", "CATEGORY_MAP_FILE",
                 "SIMPLIFI_TOKEN_FILE", "FIREFLY_TOKEN_FILE", "FIREFLY_TOKEN_PATH",
                 "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
-                "ALERTMANAGER_URL", "POD_NAMESPACE", "DRIFT_ALERT_DETAIL"):
+                "ALERTMANAGER_URL", "POD_NAMESPACE", "DRIFT_ALERT_DETAIL", "DATABASE_URL"):
         os.environ.pop(var, None)
     os.environ["STATE_DIR"] = STATE_DIR
     os.environ["FIREFLY_URL"] = "http://firefly.invalid"

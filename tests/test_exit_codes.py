@@ -1,20 +1,21 @@
 """Exit codes and log hygiene of the sync and the amazon steps, with fake
-Simplifi, Firefly and Amazon clients (no network, synthetic data only)."""
-import json
+Simplifi, Firefly and Amazon clients (no network, synthetic data only). State
+is in a throwaway Postgres database (tests/_pg.py)."""
 import logging
 import os
 import sys
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import _env  # noqa: F401  (sets STATE_DIR and sys.path)
+import _pg  # noqa: E402
 
 import requests  # noqa: E402
 from click.testing import CliRunner  # noqa: E402
 
 import db  # noqa: E402
 import main as amazon_main  # noqa: E402
+import pgstate  # noqa: E402
 import scraper  # noqa: E402
 import writer  # noqa: E402
 import sync_bridge  # noqa: E402
@@ -87,7 +88,8 @@ AMAZON_ENV = {"AMAZON_USERNAME": FAKE_LOGIN, "AMAZON_PASSWORD": "pw-synthetic",
               "AMAZON_OTP_SECRET_KEY": "otp-synthetic"}
 
 
-class TestAmazonScrape(unittest.TestCase):
+@_pg.require_pg
+class TestAmazonScrape(_pg.PgTestCase):
     def run_scrape(self, orders_fail=False, txns_fail=False):
         with mock.patch.dict(os.environ, AMAZON_ENV), \
                 mock.patch.object(scraper, "AmazonSession", FakeSession), \
@@ -122,7 +124,8 @@ class TestAmazonScrape(unittest.TestCase):
         self.assertEqual(row["status"], "failed")
 
 
-class TestAmazonEnrich(unittest.TestCase):
+@_pg.require_pg
+class TestAmazonEnrich(_pg.PgTestCase):
     def setUp(self):
         db.init_db()
         with db.get_db() as conn:
@@ -171,7 +174,7 @@ class FakeSimplifi:
     accounts = []
     txns = []
 
-    def __init__(self, token_file):
+    def __init__(self):
         pass
 
     def refresh(self):
@@ -245,10 +248,17 @@ def _sim_txns(n):
              "postedOn": "2026-01-02", "payee": "Shop", "state": "CLEARED"} for i in range(n)]
 
 
-class TestSyncExitCodes(unittest.TestCase):
+def seed_sync_state():
+    """Empty Postgres state with a synthetic Simplifi token (what import-state
+    leaves for a first run)."""
+    _pg.PgTestCase.reset_state()
+    pgstate.save_simplifi_token("access-synthetic", "refresh-synthetic")
+
+
+@_pg.require_pg
+class TestSyncExitCodes(_pg.PgTestCase):
     def setUp(self):
-        for f in (sync_bridge.STATE_FILE, sync_bridge.ACCOUNT_MAP_FILE, sync_bridge.CATEGORY_MAP_FILE):
-            Path(f).unlink(missing_ok=True)
+        seed_sync_state()
         FakeSimplifi.accounts = [{"id": "a1", "name": "Test Checking", "type": "BANK",
                                   "subType": "CHECKING", "isConnected": True,
                                   "currentBalanceAsOf": 0.0}]
@@ -294,8 +304,9 @@ class TestSyncExitCodes(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("Too many errors! HALTING sync.", logs.text)
         self.assertEqual(FakeFirefly.last.reconcile_fetches, 0)
-        state = json.loads(Path(sync_bridge.STATE_FILE).read_text())
+        state = sync_bridge.load_state()
         self.assertTrue(state["halted"])
+        self.assertEqual(state["reason"], "too_many_errors")
 
     def test_too_many_other_errors_exit_1(self):
         FakeSimplifi.txns = _sim_txns(sync_bridge.MAX_TXN_ERRORS + 5)
@@ -332,6 +343,33 @@ class TestSyncExitCodes(unittest.TestCase):
         code, logs = self.run_sync()
         self.assertEqual(code, 1)
         self.assertIn("1 accounts could not be created", logs.text)
+
+    def test_missing_database_url_exits_2(self):
+        with mock.patch.dict(os.environ, {**SYNC_ENV, "DATABASE_URL": ""}), \
+                mock.patch.object(sys, "argv", ["sync_bridge.py"]), CaptureLogs() as logs:
+            with self.assertRaises(SystemExit) as cm:
+                sync_bridge.main()
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("DATABASE_URL", logs.text)
+
+    def test_missing_token_is_an_unhandled_error(self):
+        # Unhandled, so the process exits 1 (as v0.1.3 with no token file).
+        self.reset_state()
+        with self.assertRaises(RuntimeError) as cm:
+            sync_bridge.SimplifiClient()
+        self.assertIn("import-state", str(cm.exception))
+
+    def test_second_sync_refused_while_one_runs(self):
+        other = pgstate.connect()
+        try:
+            self.assertTrue(pgstate.try_sync_lock(other))
+            code, logs = self.run_sync()
+            self.assertEqual(code, 1)
+            self.assertIn("Another sync is running", logs.text)
+        finally:
+            other.close()
+        code, _ = self.run_sync()
+        self.assertEqual(code, 0)
 
     def test_missing_env_exits_2(self):
         with mock.patch.dict(os.environ, {"SIMPLIFI_CLIENT_ID": "", "SIMPLIFI_CLIENT_SECRET": ""}), \
