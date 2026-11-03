@@ -1,3 +1,0 @@
-kind: Changed
-body: 'All state moved from files and SQLite to Postgres (`DATABASE_URL`, psycopg 3): the Simplifi token (committed right after every refresh), the sync state, both maps, the Amazon db, the rules and the cookie jar, with schema migrations in code under an advisory lock and one sync at a time. No state files and no volume for the jobs. New `import-state` and `export-state` move state between the v0.1.3 files and Postgres with per-table count and hash checks; `selfcheck` checks Postgres (`--files` for the old files); `amazon rules-load` and `rules-dump` edit the rules.'
-time: 2026-11-02T20:59:00.000000-08:00
