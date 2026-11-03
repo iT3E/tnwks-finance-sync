@@ -1,0 +1,54 @@
+---
+version: "3"
+
+# Same task names as tnwks-ops where they overlap (precommit:*, privacy:*).
+
+tasks:
+  default:
+    cmds:
+      - task --list
+
+  precommit:init:
+    desc: Install the git hooks (pre-commit and commit-msg) in this clone
+    cmds:
+      - pre-commit install --install-hooks
+      # The privacy hooks refuse every commit if the denylist can't load.
+      - pre-commit run privacy-check --all-files
+
+  precommit:run:
+    desc: Run every hook on every file
+    cmds:
+      - pre-commit run --all-files
+
+  privacy:check:
+    desc: Check tracked files and paths against the privacy denylist
+    vars:
+      OPS: '{{.TNWKS_OPS_DIR | default "../tnwks-ops"}}'
+    cmds:
+      # bin/privacy-check here reads only $PRIVACY_TERMS.
+      - PRIVACY_TERMS="${PRIVACY_TERMS:-$(cd "{{.OPS}}" && sops -d --extract '["terms"]' .github/privacy-terms.sops.yaml)}" bin/privacy-check {{.CLI_ARGS}}
+
+  privacy:sync:
+    desc: Copy the denylist from a tnwks-ops checkout into this repo's PRIVACY_TERMS Actions secret
+    vars:
+      OPS: '{{.TNWKS_OPS_DIR | default "../tnwks-ops"}}'
+    cmds:
+      # gh picks this repo from the git remote.
+      - (cd "{{.OPS}}" && sops -d --extract '["terms"]' .github/privacy-terms.sops.yaml) | gh secret set PRIVACY_TERMS
+
+  changelog:new:
+    desc: Add a Changie fragment for this PR (needs changie, brew install changie)
+    cmds:
+      - changie new
+
+  format:
+    desc: ruff format the given files (task format -- FILES); manual until the tree is formatted
+    cmds:
+      - pre-commit run --hook-stage manual ruff-format --files {{.CLI_ARGS}}
+
+  test:
+    desc: Build the image and run the unit tests in it, like CI
+    cmds:
+      - docker build -t tnwks-finance-sync:dev .
+      - docker run --rm -v "{{.ROOT_DIR}}/tests:/tests:ro" --entrypoint python3 tnwks-finance-sync:dev -m unittest discover -s /tests -v
+      - bin/image-data-guard tnwks-finance-sync:dev
