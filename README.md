@@ -442,15 +442,16 @@ Everything else the jobs tolerate exits 0 and is only logged.
     identical). Both print counts and hashes only.
 - `bin/image-test IMAGE`: the image tests CI runs before any push (smoke
   tests, the unit tests against `$TEST_POSTGRES_URL`, the data-file guard).
-- `bin/privacy-check` comes from app-template (same matching as tnwks-ops);
+- `bin/privacy-check` comes from app-repo-template (same matching as tnwks-ops);
   the term list is the `PRIVACY_TERMS` Actions secret, synced from
   tnwks-ops (`task privacy:sync`).
 
 ## Workflow
 
 This repo follows the app-repo standard in
-[iT3E/app-template](https://github.com/iT3E/app-template); `AGENTS.md` has
-the short version.
+[iT3E/app-repo-template](https://github.com/iT3E/app-repo-template), with
+CI from [iT3E/github-workflows](https://github.com/iT3E/github-workflows);
+`AGENTS.md` has the short version.
 
 - Changes go through PRs, never straight to `main`. Merge only when every
   check is green (`gh-merge-safe.sh <pr> iT3E/tnwks-finance-sync`).

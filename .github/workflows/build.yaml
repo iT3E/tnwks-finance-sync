@@ -1,10 +1,11 @@
 ---
 name: "Build"
 
-# Managed by Copier from https://github.com/iT3E/app-template (see
-# .copier-answers.yml). The logic is in the reusable workflow it calls;
-# change that in the template, and a template release reaches this repo as
-# a `copier update` PR. The @<sha> pin is that release.
+# Managed by Copier from https://github.com/iT3E/app-repo-template (see
+# .copier-answers.yml). The logic is in the reusable workflow it calls, from
+# https://github.com/iT3E/github-workflows. The template pins that release
+# (@<sha> # vX.Y.Z), and a template release moves it here as a
+# `copier update` PR.
 #
 # python: compileall (plus ruff and tests where enabled).
 # image: Docker build on PRs;
@@ -29,7 +30,7 @@ jobs:
     name: python
     permissions:
       contents: read
-    uses: iT3E/app-template/.github/workflows/python.yaml@edb329a2e98b24482fdf96b96c4d3acb40e750fe # v0.2.1
+    uses: iT3E/github-workflows/.github/workflows/python.yaml@45f64446efd0d5cd93e12c13fb594a3ab32dd0d2 # v1.0.0
     with:
       python-version: "3.12"
 
@@ -39,7 +40,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: iT3E/app-template/.github/workflows/image.yaml@edb329a2e98b24482fdf96b96c4d3acb40e750fe # v0.2.1
+    uses: iT3E/github-workflows/.github/workflows/image.yaml@45f64446efd0d5cd93e12c13fb594a3ab32dd0d2 # v1.0.0
     with:
       push-main: false
       privacy-gate: history
