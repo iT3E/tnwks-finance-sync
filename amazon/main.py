@@ -8,6 +8,7 @@ Commands:
     enrich   Write enriched data to Firefly III (dry-run by default)
     run      Full pipeline: scrape -> match -> classify -> enrich
     status   Show database stats and last run info
+    rules-load / rules-dump  Store or read the classification rules (Postgres)
 """
 
 import json
@@ -170,7 +171,42 @@ def status():
     else:
         click.echo("\nNo sync runs recorded yet.")
 
-    click.echo(f"\nDatabase: {config.DB_PATH}")
+    click.echo("\nDatabase: Postgres (DATABASE_URL), schema amazon")
+
+
+@cli.command("rules-load")
+@click.argument("path", type=click.Path(dir_okay=False, allow_dash=True))
+def rules_load(path):
+    """Validate the rules document at PATH ('-' for stdin) and store it in
+    Postgres (amazon.rules), verbatim. Prints counts only."""
+    import pgstate
+    with click.open_file(path, "r", encoding="utf-8") as f:
+        text = f.read()
+    try:
+        rules = config.parse_rules_text(text, "rules document")
+    except config.RulesError as e:
+        logger.error("Rules not loaded: %s", e)
+        sys.exit(1)
+    pgstate.save_rules_text(text)
+    config.reset_rules()
+    if rules["unknown_keys"]:
+        logger.warning("Rules document has unknown keys: %s", ", ".join(rules["unknown_keys"]))
+    click.echo(f"Rules stored in Postgres: {len(rules['category_keywords'])} keyword rules, "
+               f"fallback category {'set' if rules['llm_fallback_category'] else 'unset'}")
+
+
+@cli.command("rules-dump")
+@click.argument("path", type=click.Path(dir_okay=False, allow_dash=True))
+def rules_dump(path):
+    """Write the stored rules document to PATH ('-' for stdout), exactly as
+    stored. Exits 1 when no rules are stored."""
+    import pgstate
+    text = pgstate.load_rules_text()
+    if text is None:
+        logger.error("No rules stored in Postgres (amazon.rules)")
+        sys.exit(1)
+    with click.open_file(path, "w", encoding="utf-8") as f:
+        f.write(text)
 
 
 def _scrape_failed(results: dict):

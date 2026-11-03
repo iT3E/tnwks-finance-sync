@@ -43,7 +43,7 @@ RUN --mount=type=bind,from=build,source=/wheels,target=/wheels \
       -r /tmp/requirements.txt -c /tmp/constraints.txt
 
 # Explicit allowlist: code only, owned by root and read-only for the app user.
-COPY entrypoint.sh sync_bridge.py selfcheck.py /app/
+COPY entrypoint.sh sync_bridge.py selfcheck.py pgstate.py statefiles.py /app/
 COPY amazon/main.py amazon/config.py amazon/db.py amazon/classifier.py \
      amazon/matcher.py amazon/scraper.py amazon/writer.py /app/amazon/
 
@@ -51,6 +51,7 @@ ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HOME=/tmp \
+    TMPDIR=/tmp \
     TZ=America/Los_Angeles \
     STATE_DIR=/state
 

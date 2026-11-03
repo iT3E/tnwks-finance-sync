@@ -10,7 +10,6 @@ import os
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest import mock
 
 import _env  # noqa: F401  (sets STATE_DIR and sys.path)
@@ -19,7 +18,8 @@ import requests  # noqa: E402
 
 import sync_bridge  # noqa: E402
 from test_drift_alert import CaptureLogs, StubAlertmanager, closed_port_url  # noqa: E402
-from test_exit_codes import SYNC_ENV, FakeFirefly, FakeSimplifi, _sim_txns  # noqa: E402
+import _pg  # noqa: E402
+from test_exit_codes import SYNC_ENV, FakeFirefly, FakeSimplifi, _sim_txns, seed_sync_state  # noqa: E402
 
 BROKEN_NAME_1 = "Zed Example Old Savings"
 BROKEN_NAME_2 = "Quux Example Card"
@@ -82,8 +82,7 @@ class RefreshSimplifi(FakeSimplifi):
 
 
 def reset_fakes():
-    for f in (sync_bridge.STATE_FILE, sync_bridge.ACCOUNT_MAP_FILE, sync_bridge.CATEGORY_MAP_FILE):
-        Path(f).unlink(missing_ok=True)
+    seed_sync_state()
     sync_bridge.FRESH_LOGIN_IDS.clear()
     sync_bridge.REFRESH_COUNTS.update(triggered=None, already_fresh=None)
     RefreshSimplifi.accounts = [healthy_account()]
@@ -289,7 +288,8 @@ class TestBuildRefreshTimeoutAlert(unittest.TestCase):
 
 # ------------------------------------------------------- in the sync run ----
 
-class TestRefreshAlertsInSync(unittest.TestCase):
+@_pg.require_pg
+class TestRefreshAlertsInSync(_pg.PgTestCase):
     def setUp(self):
         reset_fakes()
 

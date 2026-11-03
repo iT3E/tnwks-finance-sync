@@ -22,31 +22,72 @@ classification rules) never go in git or the image (`.dockerignore` denies
 everything except the files the Dockerfile copies, and CI fails the build if the
 image contains a state, secret or rules file).
 
+Since v0.2.0 all state lives in Postgres (`DATABASE_URL`): no state files and no
+volume. The jobs need only `/tmp` writable. `import-state` and `export-state`
+move state between the v0.1.3 files and Postgres (the cutover and its rollback).
+
 ## Commands
 
 ```
 docker run --rm IMAGE --help
 docker run --rm IMAGE sync [--refresh-timeout N ...]   # sync_bridge.py --refresh ARGS
 docker run --rm IMAGE amazon-enrich                    # scrape, match, classify, enrich --commit
-docker run --rm IMAGE selfcheck [--job all|sync|amazon-enrich]
+docker run --rm IMAGE selfcheck [--job all|sync|amazon-enrich] [--files]
+docker run --rm IMAGE import-state [--replace] [--verify-only]
+docker run --rm IMAGE export-state [--replace]
 docker run --rm IMAGE amazon status                    # the amazon CLI directly (debugging)
+docker run --rm -i IMAGE amazon rules-load - < amazon_rules.json
+docker run --rm IMAGE amazon rules-dump -
 ```
 
 Logs go to stdout. Each command exits non-zero on failure; see
 [Exit codes](#exit-codes) for exactly what counts as one.
 
+Every command that touches Postgres first brings the schema up to date (see
+[State](#state)). `selfcheck` does not: it reports a schema that is behind.
+
 `selfcheck` checks that the required env is set (names only, values are never
-printed), that `STATE_DIR` is writable, that the state files exist (it reports
-missing ones and never creates them), that the Amazon rules file is valid
-(a missing one is a warning) and that Firefly answers
-`GET /api/v1/about` with the token. It never calls Simplifi, because refreshing
-rotates the Simplifi refresh token, and never calls Amazon.
+printed), that Postgres answers and accepts writes (not a standby), that the
+schema is at this image's version, that the state is present (counts only: the
+Simplifi token, the sync state and both maps for `sync`; the Amazon tables and
+rules for `amazon-enrich`; missing rules or cookie jar are warnings) and that
+Firefly answers `GET /api/v1/about` with the token. With `--files` it checks the
+v0.1.3 state files under `STATE_DIR` instead (present, readable, in the v0.1.3
+format; counts only; no Postgres or Firefly check), for the import job. It never
+calls Simplifi, because refreshing rotates the Simplifi refresh token, and never
+calls Amazon.
+
+`import-state` reads every v0.1.3 state file (same paths and env overrides as
+v0.1.3, see [State files (v0.1.3)](#state-files-v013)) and loads it into Postgres
+in one transaction. It refuses a database that already holds state unless
+`--replace` (which empties the state tables in the same transaction), and
+refuses while a sync is running. Before committing it compares, per table, the
+row count and a sha256 of a canonical serialization computed from the files and
+again from Postgres, and rolls everything back on any difference. It prints
+paths, counts and hashes only, never values, and exits 0 only when every table
+matches. `--verify-only` makes the same comparison against what is in Postgres
+and writes nothing. The token, sync state, both maps and the Amazon db are
+required; the rules file and the cookie jar are optional (as in v0.1.3).
+
+`export-state` is the rollback: it writes Postgres back to the v0.1.3 files in
+`STATE_DIR`: the JSON files exactly as v0.1.3 writes them (`json.dump(...,
+indent=2)`, same key and list order), the rules file and cookie jar verbatim,
+and `amazon_orders.db` with the v0.1.3 schema, the same rows, storage types and
+`sqlite_sequence`, in WAL mode. Then it reads the written files back and makes
+the same per-table comparison. It refuses to overwrite existing files unless
+`--replace`, which keeps each one (a stale `-wal`/`-shm` included) as
+`<name>.pre-export-<UTC time>`. It refuses while a sync is running.
+
+`amazon rules-load FILE` validates a rules document (as below) and stores it in
+Postgres verbatim; `amazon rules-dump FILE` writes it back out exactly (`-` is
+stdin or stdout). They are how the rules are edited now.
 
 ## Environment
 
 | Name | Required | Purpose |
 |---|---|---|
-| `STATE_DIR` | no, default `/state` | Base dir for all state (a PVC). Must be writable. |
+| `DATABASE_URL` | yes (every command but `selfcheck --files`) | Postgres URL, e.g. `postgresql://finance_sync:...@host:5432/finance_sync?sslmode=require`. Never logged. |
+| `STATE_DIR` | no, default `/state` | Base dir of the v0.1.3 state files. Read by `import-state` and `selfcheck --files`, written by `export-state`; the jobs never touch it. |
 | `SIMPLIFI_CLIENT_ID` | yes (sync) | Simplifi OAuth client id. |
 | `SIMPLIFI_CLIENT_SECRET` | yes (sync) | Simplifi OAuth client secret. |
 | `FIREFLY_URL` | no, default `https://firefly.internal.tnwks.us` | Firefly III base URL. `FIREFLY_API_URL` is accepted as the older name. |
@@ -62,32 +103,91 @@ rotates the Simplifi refresh token, and never calls Amazon.
 | `LOG_LEVEL` | no, default `INFO` | amazon job log level. |
 | `TZ` | no, default `America/Los_Angeles` | Local dates (today's date, future-dated skips). |
 
-Per-file overrides (default under `STATE_DIR`): `SIMPLIFI_TOKEN_FILE`,
+Per-file overrides for `import-state`, `export-state` and `selfcheck --files`
+(default under `STATE_DIR`, as in v0.1.3): `SIMPLIFI_TOKEN_FILE`,
 `SYNC_STATE_FILE`, `ACCOUNT_MAP_FILE`, `CATEGORY_MAP_FILE`, `AMAZON_DB_PATH`,
-`AMAZON_OUTPUT_DIR`, `AMAZONORDERS_CONFIG_DIR`, `AMAZON_RULES_FILE`.
+`AMAZONORDERS_CONFIG_DIR`, `AMAZON_RULES_FILE`. `AMAZON_OUTPUT_DIR` is no longer
+used: the amazon-orders debug output goes to the per-run temp dir.
 
-## State files
+## State
 
-| Default path | Job | Notes |
+One database (`finance_sync`, owned by the role the jobs connect as, which owns
+everything the migrations create). One connection per run, autocommit, and every
+write is its own short transaction; none is held open across a Simplifi, Firefly
+or Amazon call.
+
+| Table | Holds | v0.1.3 file |
 |---|---|---|
-| `$STATE_DIR/simplifi_token.json` | sync | `{"access", "refresh"}`. Rewritten every run: the refresh token rotates. Must be seeded. |
-| `$STATE_DIR/sync_state.json` | sync | Synced transaction ids. Rewritten every run. |
-| `$STATE_DIR/account_map.json` | sync | Simplifi account id to Firefly account id. Rewritten every run. |
-| `$STATE_DIR/category_map.json` | sync | Simplifi category id to name. Rewritten every run. |
-| `$STATE_DIR/amazon_orders.db` | amazon-enrich | SQLite (WAL, so `-wal`/`-shm` files appear next to it). |
-| `$STATE_DIR/amazon-output/` | amazon-enrich | amazon-orders debug output dir. |
-| `$STATE_DIR/amazonorders/` | amazon-enrich | amazon-orders `config.yml` (optional) and `cookies.json` session jar. |
-| `$STATE_DIR/amazon_rules.json` | amazon-enrich | Classification and match rules, read only. Seed it; see below. |
+| `public.schema_migrations` | Applied migrations (version, name, time). | |
+| `public.simplifi_token` | One row: `access`, `refresh`, `updated_at`. | `simplifi_token.json` |
+| `public.sync_state` | One row: `last_sync` (timestamptz), `extra` (json: the other keys, `stats`, `halted`, `reason`, `errors`, in file order). | `sync_state.json` |
+| `public.sync_posted` | Simplifi transaction ids the sync considers posted (`simplifi_id` primary key, `pos` order). | `sync_state.json` `synced_ids` |
+| `public.account_map` | Simplifi account id to Firefly account id, in order. | `account_map.json` |
+| `public.category_map` | Simplifi category id to name, in order. | `category_map.json` |
+| `amazon.orders`, `amazon.items`, `amazon.transactions`, `amazon.matches`, `amazon.category_cache`, `amazon.sync_log` | The six SQLite tables: same names, columns and types (TEXT as text with byte order `COLLATE "C"`, REAL as double precision, INTEGER as bigint, AUTOINCREMENT as identity, `created_at` still text in SQLite's UTC `YYYY-MM-DD HH:MM:SS` form), same constraints and indexes. | `amazon_orders.db` |
+| `amazon.rules` | One row: the rules document, verbatim (`json` keeps the text as given). | `amazon_rules.json` |
+| `amazon.session` | One row: the amazon-orders `cookies.json` (and an optional `config.yml`), verbatim. | `amazonorders/` |
 
-Only one copy of the sync may ever run against a given Simplifi token: two runs
-racing the refresh would leave one holding a dead refresh token.
+- **Migrations** are ordered and append-only, in `pgstate.py`. Every command
+  except `selfcheck` applies the pending ones in one transaction under an
+  advisory lock, so concurrent runs wait and then find them applied. A database
+  newer than the image is refused.
+- **The Simplifi token** is written in its own committed transaction right
+  after every refresh (the first one, and any on a 401 mid-run), before
+  anything else can fail: the old refresh token is already dead by then. A
+  failed write is retried on a new connection (5 attempts). Before the first
+  refresh the sync checks that Postgres takes writes.
+- **One sync at a time**: the sync holds a session advisory lock for the whole
+  run. A second one exits 1 (`Another sync is running`); `import-state` and
+  `export-state` refuse while it is held.
+- **Sync state**: the skip and post decisions are unchanged from v0.1.3. Each
+  transaction the sync posts (or finds already in Firefly) is recorded in
+  `sync_posted` at once, in its own transaction, so a pod killed mid-run no
+  longer forgets what it posted since the last save. The saves of v0.1.3
+  (every 100 created, the final one, the `halted` ones) write `last_sync`, the
+  ids and the other keys in one transaction. `halted` is still written and still
+  not read; the next run clears it as before.
+- **Amazon db**: each statement runs in a savepoint, so a failing statement is
+  undone on its own and the rest of the step carries on, as on SQLite (the
+  scraper skips one bad order and keeps the others). `ORDER BY` keeps SQLite's
+  order (NULLs last under `DESC`, ties as SQLite's plan returned them).
+- **Cookie jar**: for each scrape, `amazon.session` is written to a fresh temp
+  dir under `/tmp`, which is the library's config dir; after the scrape the jar
+  is saved back if it changed and the dir is removed.
 
-## Amazon rules file
+### State files (v0.1.3)
+
+Only `import-state`, `export-state` and `selfcheck --files` use these.
+
+| Default path | Notes |
+|---|---|
+| `$STATE_DIR/simplifi_token.json` | `{"access", "refresh"}`. |
+| `$STATE_DIR/sync_state.json` | `last_sync`, `synced_ids`, `stats`, and `halted`, `reason`, `errors` after a halt. |
+| `$STATE_DIR/account_map.json` | Simplifi account id to Firefly account id. |
+| `$STATE_DIR/category_map.json` | Simplifi category id to name. |
+| `$STATE_DIR/amazon_orders.db` | SQLite (WAL). `import-state` reads a private copy (with its `-wal`), so the original is never opened. |
+| `$STATE_DIR/amazonorders/` | amazon-orders `cookies.json` and optional `config.yml`. |
+| `$STATE_DIR/amazon_rules.json` | Classification and match rules. |
+
+## Cutover from v0.1.3 and rollback
+
+1. Suspend both CronJobs and let a running job finish.
+2. Run `selfcheck --files`, then `import-state`, as a Job with the old volume
+   mounted at `/state` and `DATABASE_URL` set. Exit 0 with every table `OK`.
+3. Run `selfcheck` with the CronJobs' env (no volume): exit 0.
+4. Switch the CronJobs to v0.2.0 without the volume and resume them.
+
+Rollback: suspend the CronJobs, run `export-state --replace` with the volume
+mounted (it writes the current token, which has rotated since the import),
+then go back to v0.1.3 with the volume.
+
+## Amazon rules
 
 The keyword rules, category names and match rules come from the household's own
-purchases, so they are data, not code. `amazon-enrich` reads them from
-`$STATE_DIR/amazon_rules.json` (or `AMAZON_RULES_FILE`) on first use and logs
-only counts:
+purchases, so they are data, not code. `amazon-enrich` reads them from Postgres
+(`amazon.rules`) on first use and logs only counts. They get there with
+`import-state` (from `$STATE_DIR/amazon_rules.json` or `AMAZON_RULES_FILE`) or
+`amazon rules-load FILE`, which validate them the same way:
 
 ```json
 {
@@ -114,9 +214,10 @@ only counts:
 
 Every key is optional; a missing key keeps its default (shown above, with no
 keyword rules and no fallback). A key that is present replaces the default list.
-Unknown keys are logged as a warning. If the file is missing the job logs a
+Unknown keys are logged as a warning. If no rules are stored the job logs a
 warning and runs with the defaults: nothing is classified by keyword, only by
-the LLM if a key is set. An unreadable or invalid file is an error (exit 1).
+the LLM if a key is set. Invalid stored rules are an error (exit 1);
+`rules-load` and `import-state` refuse an invalid document.
 
 ## Drift alert
 
@@ -265,8 +366,9 @@ Everything else the jobs tolerate exits 0 and is only logged.
 | Job | Exit | When |
 |---|---|---|
 | all | 2 | Usage error (unknown command or option). |
-| `sync` | 2 | Missing `SIMPLIFI_CLIENT_ID`, `SIMPLIFI_CLIENT_SECRET` or the Firefly token. |
-| `sync` | 1 | Any unhandled error: Simplifi token file missing or unreadable, Simplifi token refresh, dataset, account, category or transaction fetch failing, Firefly `/about` failing, state files not writable. |
+| `sync` | 2 | Missing `SIMPLIFI_CLIENT_ID`, `SIMPLIFI_CLIENT_SECRET`, `DATABASE_URL` or the Firefly token. |
+| `sync` | 1 | Any unhandled error: Simplifi token missing in Postgres, Simplifi token refresh, dataset, account, category or transaction fetch failing, Firefly `/about` failing, Postgres unreachable, read-only or failing a write (including the token save after its retries), a schema newer than the image. |
+| `sync` | 1 | Another sync holds the advisory lock (`Another sync is running`). |
 | `sync` | 1 | More than 10 Simplifi transactions failing schema validation (`Too many validation failures! HALTING sync.`). |
 | `sync` | 1 | More than 50 transactions failing to post to Firefly (`Too many errors! HALTING sync.`). State is saved with `halted: true` and reconciliation is skipped, so opening balances are not adjusted around the missing transactions. |
 | `sync` | 1 | A Firefly account that could not be created (`Failed to create account`). The rest of the sync and the reconciliation still run first. |
@@ -281,31 +383,62 @@ Everything else the jobs tolerate exits 0 and is only logged.
 | `amazon-enrich` | 1 | scrape: Amazon login failing, or `AMAZON_USERNAME` or `AMAZON_PASSWORD` missing. |
 | `amazon-enrich` | 1 | scrape: fetching the order history or the transaction list failing (`Failed to fetch orders`, `Failed to fetch transactions`, then `Scrape FAILED`). The other fetch still runs and is stored first. |
 | `amazon-enrich` | 1 | match: any Firefly error (the transaction list fetch is not caught). |
-| `amazon-enrich` | 1 | classify: the rules file exists but is unreadable or invalid. |
+| `amazon-enrich` | 1 | classify: the stored rules are invalid. |
 | `amazon-enrich` | 1 | enrich: every matched record failing (`Enrich FAILED: all N matched records failed`, e.g. Firefly down). |
-| `amazon-enrich` | 1 | Any other unhandled error (database, Firefly token missing). |
+| `amazon-enrich` | 1 | Any other unhandled error (Postgres, `DATABASE_URL` missing, Firefly token missing). |
 | `amazon-enrich` | 0 | scrape: a single order or transaction that could not be stored (`Error processing order ...`). |
 | `amazon-enrich` | 0 | match or classify: no data yet (`Run 'scrape' first`, `Run 'match' first`). |
-| `amazon-enrich` | 0 | classify: rules file missing (warning), Firefly categories not fetched for the LLM (warning), an LLM call failing, items left unclassified. |
+| `amazon-enrich` | 0 | classify: no rules stored (warning), Firefly categories not fetched for the LLM (warning), an LLM call failing, items left unclassified. |
 | `amazon-enrich` | 0 | enrich: some matched records failing, tag creation failing (an existing tag answers 422). |
 | `selfcheck` | 1 | Any check failed (`FAIL` lines). `WARN` lines do not fail it. |
+| `import-state` | 0 | Loaded and every table matches (or, `--verify-only`, every table matches). |
+| `import-state` | 1 | A required file missing or not in the v0.1.3 format, Postgres already holding state without `--replace`, a sync running, any table `MISMATCH` (rolled back), a Postgres error. |
+| `import-state`, `export-state` | 2 | `DATABASE_URL` missing, or a usage error. |
+| `export-state` | 0 | Written and every table read back matches. |
+| `export-state` | 1 | A file exists without `--replace`, a sync running, a table `MISMATCH`, a Postgres error. |
+| `amazon rules-load` | 1 | Invalid rules document (nothing stored). |
+| `amazon rules-dump` | 1 | No rules stored. |
 
 ## Development
 
 - Dependencies: `amazon/requirements.txt` (top level) and `constraints.txt` (full
   frozen set). `amazoncaptcha` caps Pillow below 9.6, which has no cp312 wheel, so
-  the Dockerfile builds wheels in a separate stage.
+  the Dockerfile builds wheels in a separate stage. Postgres: psycopg 3 with the
+  binary wheel (`psycopg[binary]`), pinned.
 - `bin/image-data-guard IMAGE` fails if the image has `*.db`, `*.sqlite*`, `.env`,
-  `*token*.json`, `account_map.json`, `category_map.json`, `sync_state.json` or
-  `amazon_rules.json` outside site-packages.
+  `*token*.json`, `account_map.json`, `category_map.json`, `sync_state.json`,
+  `amazon_rules.json` or `cookies.json` outside site-packages.
 - Tests: `tests/` (unittest, synthetic data only; pytest collects them too), run
-  in the built image by CI:
-  `docker run --rm -v "$PWD/tests:/tests:ro" --entrypoint python3 IMAGE -m unittest discover -s /tests -v`.
-  `tests/test_drift_alert.py` and `tests/test_refresh_alerts.py` stand up a
-  local stub HTTP server for Alertmanager; nothing real is called.
-  `tests/test_rules_equivalence.py` is local only: with `ORIGINAL_AMAZON_DIR` (the
-  old host code) and `AMAZON_RULES_FILE` (mount both) it checks that the rules
-  file reproduces the old hard-coded rules and results exactly, printing only
-  counts and hashes. Without them it is skipped.
+  in the built image by CI against a throwaway `postgres:18` service container
+  (`task test` does the same locally with docker):
+  `docker run --rm --network host -v "$PWD/tests:/tests:ro" -e TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:5432/postgres?sslmode=disable -e FINANCE_SYNC_REQUIRE_PG=1 --entrypoint python3 IMAGE -m unittest discover -s /tests -v`.
+  `TEST_DATABASE_URL` is an admin connection; each test class gets a fresh
+  database owned by a plain role and drops it afterwards. Without it the
+  Postgres tests skip, unless `FINANCE_SYNC_REQUIRE_PG=1` (CI) makes that a
+  failure.
+  - `test_migrations.py`: idempotent, concurrent runs apply once (advisory
+    lock), the app role owns everything, a newer schema is refused.
+  - `test_token_durability.py`: the sync is SIGKILLed right after the token
+    refresh, and after a mid-run refresh on a 401; the new token is in
+    Postgres. Also retries, an open transaction, a read-only server.
+  - `test_sync_state_equivalence.py`: v0.1.3's sync (`tests/legacy/`, a verbatim
+    copy) and this one, side by side on the same synthetic data over several
+    runs: same Firefly calls, counts, exit codes and saved state, halts
+    included.
+  - `test_amazon_db_parity.py`: v0.1.3's amazon code on SQLite and this one on
+    Postgres run the same scrape, match, classify and enrich pipeline; every
+    result, Firefly write, table and query helper must match.
+  - `test_import_export.py`: the round trip (files, import, export, compare),
+    refusal without `--replace`, verification failing on tampered data, format
+    checks, no values in the output. `test_selfcheck.py`: pass and fail.
+  - `test_drift_alert.py` and `test_refresh_alerts.py` stand up a local stub
+    HTTP server for Alertmanager; nothing real is called.
+  - Local only, skipped otherwise: `test_rules_equivalence.py` (with
+    `ORIGINAL_AMAZON_DIR`, the old host code, and `AMAZON_RULES_FILE`: the rules
+    reproduce the old hard-coded rules and results exactly) and
+    `test_real_state_equivalence.py` (with `REAL_STATE_JSON_DIR`,
+    `REAL_STATE_AMAZON_DB`, `REAL_STATE_RULES`: copies of the real state go
+    through import and export into a throwaway Postgres and come back
+    identical). Both print counts and hashes only.
 - `bin/privacy-check` is a copy of the tnwks-ops script; the term list is the
   `PRIVACY_TERMS` Actions secret, synced from tnwks-ops.

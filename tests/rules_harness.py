@@ -8,7 +8,8 @@ from the rules file).
 Works with both copies because it only calls functions they share:
 classifier._classify_by_keyword, classifier._classify_by_llm,
 classifier.run_classifier and matcher._is_amazon_transaction. The LLM and
-Firefly are faked; the database is a throwaway file.
+Firefly are faked; the database is a throwaway file (old code) or the
+throwaway Postgres in DATABASE_URL (this repo's code; the rules come from it).
 """
 import json
 import logging
@@ -53,6 +54,10 @@ def main():
         path = Path(tmp) / "harness.db"
         db.DB_PATH = path
         db.init_db(path)
+        if os.environ.get("DATABASE_URL"):
+            with db.get_db(path) as conn:
+                for t in ("matches", "transactions", "items", "orders", "category_cache"):
+                    conn.execute(f"DELETE FROM {t}")
         with db.get_db(path) as conn:
             for i, titles in enumerate(inputs["orders"]):
                 order = f"H-{i}"

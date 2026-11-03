@@ -10,24 +10,22 @@ import logging
 import hashlib
 import time
 from datetime import datetime, timezone, timedelta
-from pathlib import Path
 from typing import Optional
 
+import psycopg
 import requests
+
+import pgstate
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
                     stream=sys.stdout)
 logger = logging.getLogger(__name__)
 
-# Paths: all state lives under one base dir, STATE_DIR (default /state).
-# Each file can be overridden on its own. The sync rewrites the Simplifi token
-# file (the refresh token rotates), sync_state.json, account_map.json and
-# category_map.json on every run, so STATE_DIR must be writable and persistent.
-STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
-STATE_FILE = Path(os.environ.get("SYNC_STATE_FILE", str(STATE_DIR / "sync_state.json")))
-ACCOUNT_MAP_FILE = Path(os.environ.get("ACCOUNT_MAP_FILE", str(STATE_DIR / "account_map.json")))
-CATEGORY_MAP_FILE = Path(os.environ.get("CATEGORY_MAP_FILE", str(STATE_DIR / "category_map.json")))
-SIMPLIFI_TOKEN_FILE = Path(os.environ.get("SIMPLIFI_TOKEN_FILE", str(STATE_DIR / "simplifi_token.json")))
+# State: all of it lives in Postgres (DATABASE_URL, see pgstate.py): the
+# Simplifi token (written in its own transaction right after every refresh,
+# the refresh token rotates), the sync state, the account map and the
+# category map. The v0.1.3 state files under STATE_DIR are read and written
+# only by import-state and export-state (statefiles.py).
 
 # Firefly III: FIREFLY_URL (FIREFLY_API_URL is accepted too, for the amazon job's old name)
 FIREFLY_URL = (os.environ.get("FIREFLY_URL") or os.environ.get("FIREFLY_API_URL")
@@ -84,7 +82,7 @@ def load_firefly_token() -> str:
 
 def missing_sync_env(need_firefly: bool = True) -> list:
     """Required env for the sync that is unset (names only, never values)."""
-    missing = [v for v in ("SIMPLIFI_CLIENT_ID", "SIMPLIFI_CLIENT_SECRET")
+    missing = [v for v in ("SIMPLIFI_CLIENT_ID", "SIMPLIFI_CLIENT_SECRET", pgstate.DATABASE_URL_VAR)
                if not os.environ.get(v, "").strip()]
     if need_firefly and firefly_token_source() is None:
         missing.append("FIREFLY_TOKEN or FIREFLY_TOKEN_FILE")
@@ -92,23 +90,26 @@ def missing_sync_env(need_firefly: bool = True) -> list:
 
 
 class SimplifiClient:
-    """Simplifi API client with auto token refresh."""
+    """Simplifi API client with auto token refresh. The token lives in
+    Postgres (public.simplifi_token)."""
 
-    def __init__(self, token_file: str):
-        self.token_file = Path(token_file)
+    def __init__(self):
         self.session = requests.Session()
         self._load_tokens()
 
     def _load_tokens(self):
-        with open(self.token_file) as f:
-            tokens = json.load(f)
+        tokens = pgstate.load_simplifi_token()
+        if tokens is None:
+            raise RuntimeError("Simplifi token not found in Postgres (public.simplifi_token); "
+                               "seed it with import-state")
         self.access_token = tokens["access"]
         self.refresh_token = tokens["refresh"]
         self.session.headers["Authorization"] = f"Bearer {self.access_token}"
 
     def _save_tokens(self):
-        with open(self.token_file, "w") as f:
-            json.dump({"access": self.access_token, "refresh": self.refresh_token}, f, indent=2)
+        # Its own committed transaction, before anything else can fail: the
+        # old refresh token is already dead.
+        pgstate.save_simplifi_token(self.access_token, self.refresh_token)
 
     def refresh(self):
         """Refresh access token using refresh token."""
@@ -428,15 +429,32 @@ def simplifi_account_role(account_type: str, subtype: str = None) -> str:
 
 
 def load_state() -> dict:
-    if STATE_FILE.exists():
-        with open(STATE_FILE) as f:
-            return json.load(f)
-    return {"last_sync": None, "synced_ids": [], "account_map": {}, "category_map": {}}
+    """The v0.1.3 sync_state.json document, from Postgres. Only synced_ids is
+    read by the sync."""
+    row = pgstate.load_sync_state()
+    if row is None:
+        # v0.1.3's default for a missing file, with any ids already recorded.
+        return {"last_sync": None, "synced_ids": pgstate.load_synced_ids(),
+                "account_map": {}, "category_map": {}}
+    return {"last_sync": row["last_sync"].isoformat() if row["last_sync"] else None,
+            "synced_ids": pgstate.load_synced_ids(), **row["extra"]}
 
 
 def save_state(state: dict):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+    """The v0.1.3 save_state: the whole document, in one transaction.
+    last_sync is an ISO timestamp (stored as timestamptz), synced_ids goes to
+    public.sync_posted, every other key (in order) to sync_state.extra."""
+    last_sync = state.get("last_sync")
+    if isinstance(last_sync, str):
+        last_sync = datetime.fromisoformat(last_sync)
+    extra = {k: v for k, v in state.items() if k not in ("last_sync", "synced_ids")}
+    pgstate.save_sync_state(last_sync, extra, state.get("synced_ids", []))
+
+
+def record_posted(sid: str):
+    """One transaction the sync now considers posted, committed at once (in
+    v0.1.3 it reached the state file at the next save)."""
+    pgstate.record_posted(sid)
 
 
 # Failure limits for one run (see sync_transactions).
@@ -455,10 +473,7 @@ def sync_accounts(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: 
     logger.info("Syncing accounts...")
 
     # Load existing map
-    account_map = {}
-    if ACCOUNT_MAP_FILE.exists():
-        with open(ACCOUNT_MAP_FILE) as f:
-            account_map = json.load(f)
+    account_map = pgstate.load_account_map()
 
     s_accounts = simplifi.get_accounts(dataset_id)
     logger.info(f"Simplifi accounts: {len(s_accounts)}")
@@ -521,8 +536,7 @@ def sync_accounts(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: 
             logger.error(f"  Failed to create account {name}: {e}")
 
     # Save map
-    with open(ACCOUNT_MAP_FILE, "w") as f:
-        json.dump(account_map, f, indent=2)
+    pgstate.save_account_map(account_map)
 
     # Build set of Simplifi account IDs that are balance-only (no transaction sync)
     balance_only_ids = set()
@@ -541,8 +555,7 @@ def sync_categories(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id
     s_cats = simplifi.get_categories(dataset_id)
     cat_map = {str(c["id"]): c["name"] for c in s_cats}
 
-    with open(CATEGORY_MAP_FILE, "w") as f:
-        json.dump(cat_map, f, indent=2)
+    pgstate.save_category_map(cat_map)
 
     logger.info(f"Categories: {len(cat_map)} mapped")
     return cat_map
@@ -669,11 +682,13 @@ def sync_transactions(simplifi: SimplifiClient, firefly: FireflyClient,
             # corrupted or reset.
             existing = firefly.search_transactions(sid)
             if existing:
+                record_posted(sid)
                 synced_ids.add(sid)
                 skipped += 1
                 continue
 
             firefly.create_transaction(ff_txn)
+            record_posted(sid)
             synced_ids.add(sid)
             created += 1
             if created % 100 == 0:
@@ -681,8 +696,12 @@ def sync_transactions(simplifi: SimplifiClient, firefly: FireflyClient,
                 # Periodic state save
                 save_state({"last_sync": datetime.now(timezone.utc).isoformat(),
                            "synced_ids": list(synced_ids)})
+        except psycopg.Error:
+            # A state write failing is not a transaction failure: stop the run.
+            raise
         except requests.exceptions.HTTPError as e:
             if "Duplicate" in str(e) or "duplicate" in str(getattr(e, 'response', {}).text if hasattr(e, 'response') else ''):
+                record_posted(sid)
                 synced_ids.add(sid)
                 skipped += 1
             else:
@@ -1023,6 +1042,28 @@ def push_refresh_timeout_alert(timeout_secs: int, triggered: Optional[int],
 
 
 def main():
+    try:
+        _main()
+    finally:
+        # The session lock also goes with the connection; release it anyway
+        # (tests run several syncs on one connection).
+        if _SYNC_LOCK_HELD:
+            try:
+                pgstate.release_sync_lock()
+            except Exception:
+                pass
+            _set_sync_lock(False)
+
+
+_SYNC_LOCK_HELD = False
+
+
+def _set_sync_lock(held: bool):
+    global _SYNC_LOCK_HELD
+    _SYNC_LOCK_HELD = held
+
+
+def _main():
     import argparse
     parser = argparse.ArgumentParser(description="Simplifi → Firefly III Sync")
     parser.add_argument("--refresh", action="store_true",
@@ -1039,12 +1080,21 @@ def main():
         logger.critical(f"Missing required environment: {', '.join(missing)}")
         sys.exit(2)
 
-    # Load configs
-    simplifi_token_file = str(SIMPLIFI_TOKEN_FILE)
     firefly_url = FIREFLY_URL
 
+    # State: connect and migrate, make sure no other sync runs against the
+    # same token, and that Postgres takes writes before the token rotates.
+    pgstate.conn()
+    if pgstate.try_sync_lock():
+        _set_sync_lock(True)
+    else:
+        logger.critical("Another sync is running (Postgres advisory lock held); refusing to "
+                        "start: two runs would race the Simplifi token refresh")
+        sys.exit(1)
+    pgstate.check_writable()
+
     # Init Simplifi client
-    simplifi = SimplifiClient(simplifi_token_file)
+    simplifi = SimplifiClient()
     simplifi.refresh()
     dataset_id = simplifi.get_dataset_id()
     logger.info(f"Simplifi dataset: {dataset_id}")

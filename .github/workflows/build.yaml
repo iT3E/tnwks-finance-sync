@@ -37,6 +37,21 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # A throwaway Postgres for the unit tests (the jobs keep their state in
+    # Postgres). The tests create a database per test class, owned by a
+    # plain role, and drop it afterwards.
+    services:
+      postgres:
+        image: postgres:18@sha256:3a4264520e121176619f54ff867d12774bc81e95e7b84db58d63bccdb6144b81
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - "5432:5432"
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,16 +96,37 @@ jobs:
           docker run --rm tnwks-finance-sync:ci sync --help
           docker run --rm tnwks-finance-sync:ci amazon-enrich --help
           docker run --rm tnwks-finance-sync:ci selfcheck --help
+          docker run --rm tnwks-finance-sync:ci import-state --help
+          docker run --rm tnwks-finance-sync:ci export-state --help
           test "$(docker run --rm --entrypoint id tnwks-finance-sync:ci -u)" = "1000"
-          # The sync must refuse to start without its credentials.
-          if docker run --rm tnwks-finance-sync:ci sync; then
-            echo "::error::sync started without SIMPLIFI_CLIENT_ID/SECRET"; exit 1
+          # The sync must refuse to start without its credentials (exit 2),
+          # and without DATABASE_URL.
+          rc=0; docker run --rm tnwks-finance-sync:ci sync || rc=$?
+          if [ "$rc" -ne 2 ]; then
+            echo "::error::sync without SIMPLIFI_CLIENT_ID/SECRET exited $rc, expected 2"; exit 1
+          fi
+          rc=0; docker run --rm -e SIMPLIFI_CLIENT_ID=x -e SIMPLIFI_CLIENT_SECRET=x -e FIREFLY_TOKEN=x \
+            tnwks-finance-sync:ci sync || rc=$?
+          if [ "$rc" -ne 2 ]; then
+            echo "::error::sync without DATABASE_URL exited $rc, expected 2"; exit 1
+          fi
+          # selfcheck fails against a Postgres without state.
+          if docker run --rm --network host -e FIREFLY_TOKEN=x \
+              -e DATABASE_URL="postgresql://postgres@127.0.0.1:5432/postgres?sslmode=disable" \
+              tnwks-finance-sync:ci selfcheck; then
+            echo "::error::selfcheck passed without any state"; exit 1
           fi
 
       - name: Unit tests
+        # FINANCE_SYNC_REQUIRE_PG: a missing database fails the Postgres
+        # tests instead of skipping them. selfcheck pass/fail, import and
+        # export round trips, token durability and the v0.1.3 equivalence
+        # tests are among them.
         run: |
-          docker run --rm -v "$PWD/tests:/tests:ro" --entrypoint python3 \
-            tnwks-finance-sync:ci -m unittest discover -s /tests -v
+          docker run --rm --network host -v "$PWD/tests:/tests:ro" \
+            -e TEST_DATABASE_URL="postgresql://postgres@127.0.0.1:5432/postgres?sslmode=disable" \
+            -e FINANCE_SYNC_REQUIRE_PG=1 \
+            --entrypoint python3 tnwks-finance-sync:ci -m unittest discover -s /tests -v
 
       - name: Data-file guard
         run: bin/image-data-guard tnwks-finance-sync:ci

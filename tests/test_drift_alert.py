@@ -10,7 +10,6 @@ import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from unittest import mock
 
 import _env  # noqa: F401  (sets STATE_DIR and sys.path)
@@ -18,7 +17,8 @@ import _env  # noqa: F401  (sets STATE_DIR and sys.path)
 import requests  # noqa: E402
 
 import sync_bridge  # noqa: E402
-from test_exit_codes import SYNC_ENV, FakeFirefly, FakeSimplifi, _sim_txns  # noqa: E402
+import _pg  # noqa: E402
+from test_exit_codes import SYNC_ENV, FakeFirefly, FakeSimplifi, _sim_txns, seed_sync_state  # noqa: E402
 from test_exit_codes import CaptureLogs as _CaptureLogs  # noqa: E402
 
 SYNTHETIC_NAME = "Zed Example Checking"
@@ -165,10 +165,10 @@ class TestBuildDriftAlert(unittest.TestCase):
         self.assertIn("Drift alert not delivered: Timeout", logs.text)
 
 
-class TestDriftAlertInSync(unittest.TestCase):
+@_pg.require_pg
+class TestDriftAlertInSync(_pg.PgTestCase):
     def setUp(self):
-        for f in (sync_bridge.STATE_FILE, sync_bridge.ACCOUNT_MAP_FILE, sync_bridge.CATEGORY_MAP_FILE):
-            Path(f).unlink(missing_ok=True)
+        seed_sync_state()
         FakeSimplifi.accounts = [{"id": "a1", "name": SYNTHETIC_NAME, "type": "BANK",
                                   "subType": "CHECKING", "isConnected": True,
                                   "currentBalanceAsOf": 0.0}]
