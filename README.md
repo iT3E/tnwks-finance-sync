@@ -4,7 +4,9 @@ Container image for two finance jobs that feed Firefly III:
 
 - `sync`: Simplifi to Firefly III daily sync (`sync_bridge.py --refresh`). Triggers a
   bank refresh, waits for it, syncs categories, accounts and transactions, then
-  reconciles balances. Drift at or above $100 is logged as `ALERT drift ...`.
+  reconciles balances. Drift at or above $100 is logged as `ALERT drift ...` and,
+  with `ALERTMANAGER_URL` set, pushed to Alertmanager (see
+  [Drift alert](#drift-alert)).
 - `amazon-enrich`: weekly Amazon order enrichment (`amazon/main.py`): scrape the
   last 30 days with full details, match to Firefly transactions, classify items,
   write categories and notes back (`enrich --commit`). Plain HTTP plus TOTP via the
@@ -52,6 +54,9 @@ rotates the Simplifi refresh token, and never calls Amazon.
 | `AMAZON_PASSWORD` | yes (amazon-enrich) | Amazon password. |
 | `AMAZON_OTP_SECRET_KEY` | yes (amazon-enrich) | TOTP secret for Amazon 2FA. |
 | `LLM_PROVIDER`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | no | Optional LLM fallback for `classify`. Without a key, keyword rules only. |
+| `ALERTMANAGER_URL` | no | sync: Alertmanager base URL, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset: no drift alert is pushed (the log lines stay). |
+| `DRIFT_ALERT_DETAIL` | no, default `counts` | sync: `counts` keeps account names out of the drift alert; `names` adds account display names. Any other value logs a warning and means `counts`. |
+| `POD_NAMESPACE` | no | sync: sets the drift alert's `namespace` label (downward API `metadata.namespace`). Unset: no `namespace` label. |
 | `LOG_LEVEL` | no, default `INFO` | amazon job log level. |
 | `TZ` | no, default `America/Los_Angeles` | Local dates (today's date, future-dated skips). |
 
@@ -111,6 +116,46 @@ Unknown keys are logged as a warning. If the file is missing the job logs a
 warning and runs with the defaults: nothing is classified by keyword, only by
 the LLM if a key is set. An unreadable or invalid file is an error (exit 1).
 
+## Drift alert
+
+After reconciliation, if any account drifted by $100 or more (the accounts
+logged as `ALERT drift ...`) and `ALERTMANAGER_URL` is set, the sync POSTs one
+alert to `$ALERTMANAGER_URL/api/v2/alerts`. Job failures and staleness are left
+to the cluster's kube-state-metrics alerts; this covers the one problem the sync
+fixes on its own and still exits 0 for.
+
+```json
+[
+  {
+    "labels": {
+      "alertname": "FinanceReconciliationDrift",
+      "severity": "warning",
+      "job": "finance-sync",
+      "namespace": "finance"
+    },
+    "annotations": {
+      "summary": "Reconciliation drift over $100 on 2 account(s), corrected",
+      "description": "The Simplifi to Firefly III sync found 2 account(s) whose Firefly balance was off from Simplifi by $100 or more, and corrected them by adjusting the opening balance. Largest absolute drift $250.50, total absolute drift $400.50. Missing or duplicate transactions are the usual cause; the finance-sync job log has the per-account detail (ALERT drift lines)."
+    },
+    "startsAt": "2026-01-02T03:04:05Z",
+    "endsAt": "2026-01-02T09:04:05Z"
+  }
+]
+```
+
+- The alert resolves on its own 6 hours after `startsAt`. A later run that drifts
+  again pushes a fresh one.
+- By default it carries counts and amounts only, never account names: names can
+  contain people's names and the alert goes to a group chat. With
+  `DRIFT_ALERT_DETAIL=names` the description ends with
+  `Accounts: <name> $+150.00; <name> $-250.50.` Names never go in labels or the
+  summary. The job log keeps the full per-account detail either way.
+- `namespace` comes from `POD_NAMESPACE` and is left out when that is unset.
+- Delivery is best effort: one attempt, 10s timeout, no retries. A failure logs
+  `Drift alert not delivered: <error type>` or `... answered HTTP <code>` as a
+  WARNING and does not change the exit code. The URL is never logged. Success
+  logs `Drift alert sent to Alertmanager (N account(s))`.
+
 ## Exit codes
 
 Non-zero means the run failed and needs a look (a Kubernetes Job failure).
@@ -127,7 +172,8 @@ Everything else the jobs tolerate exits 0 and is only logged.
 | `sync` | 1 | A reconciliation failure: a Firefly account that could not be fetched or corrected (`Reconciliation failures`). The other accounts are still reconciled first. |
 | `sync` | 0 | Up to 50 transactions failing to post (`Failed txn ...`); they are retried next run. |
 | `sync` | 0 | Up to 10 schema validation failures (skipped). |
-| `sync` | 0 | Drift corrected, including `ALERT drift ...` (at or above $100). Alert on that log line. |
+| `sync` | 0 | Drift corrected, including `ALERT drift ...` (at or above $100). The sync pushes the [drift alert](#drift-alert) itself. |
+| `sync` | unchanged | The drift alert POST failing (`Drift alert not delivered: ...` warning). |
 | `sync` | 0 | Refresh wait timed out (`Proceeding with potentially stale data`), a refresh trigger failing for one institution, or a `BROKEN CONNECTION` account. |
 | `amazon-enrich` | step's code | Stops at the first failing step and exits with its code. |
 | `amazon-enrich` | 1 | scrape: Amazon login failing, or `AMAZON_USERNAME` or `AMAZON_PASSWORD` missing. |
@@ -150,8 +196,11 @@ Everything else the jobs tolerate exits 0 and is only logged.
 - `bin/image-data-guard IMAGE` fails if the image has `*.db`, `*.sqlite*`, `.env`,
   `*token*.json`, `account_map.json`, `category_map.json`, `sync_state.json` or
   `amazon_rules.json` outside site-packages.
-- Tests: `tests/` (unittest, synthetic data only), run in the built image by CI:
+- Tests: `tests/` (unittest, synthetic data only; pytest collects them too), run
+  in the built image by CI:
   `docker run --rm -v "$PWD/tests:/tests:ro" --entrypoint python3 IMAGE -m unittest discover -s /tests -v`.
+  `tests/test_drift_alert.py` stands up a local stub HTTP server for
+  Alertmanager; nothing real is called.
   `tests/test_rules_equivalence.py` is local only: with `ORIGINAL_AMAZON_DIR` (the
   old host code) and `AMAZON_RULES_FILE` (mount both) it checks that the rules
   file reproduces the old hard-coded rules and results exactly, printing only

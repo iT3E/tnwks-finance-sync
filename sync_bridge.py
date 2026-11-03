@@ -39,6 +39,14 @@ SIMPLIFI_CLIENT_ID = os.environ.get("SIMPLIFI_CLIENT_ID", "")
 SIMPLIFI_CLIENT_SECRET = os.environ.get("SIMPLIFI_CLIENT_SECRET", "")
 SIMPLIFI_REDIRECT_URI = "https://app.simplifimoney.com/login"
 
+# Reconciliation drift at or above this (absolute dollars) is logged as
+# "ALERT drift" and, with ALERTMANAGER_URL set, pushed to Alertmanager.
+DRIFT_ALERT_THRESHOLD = 100.0
+# Alertmanager push: one POST, no retries, this timeout (seconds).
+ALERTMANAGER_TIMEOUT = 10
+# How long a pushed drift alert stays active (Alertmanager resolves it at endsAt).
+DRIFT_ALERT_DURATION = timedelta(hours=6)
+
 
 def firefly_token_source() -> Optional[str]:
     """Name of the env var that supplies the Firefly token, or None if none is set."""
@@ -776,6 +784,84 @@ def reconcile_balances(simplifi: SimplifiClient, firefly: FireflyClient,
     return stats
 
 
+def _rfc3339(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def drift_alert_detail() -> str:
+    """"counts" (default: no account names) or "names" (DRIFT_ALERT_DETAIL=names)."""
+    value = os.environ.get("DRIFT_ALERT_DETAIL", "").strip().lower()
+    if value in ("", "counts"):
+        return "counts"
+    if value == "names":
+        return "names"
+    logger.warning("Unknown DRIFT_ALERT_DETAIL value; using 'counts' (no account names)")
+    return "counts"
+
+
+def build_drift_alert(alerts: list, now: Optional[datetime] = None,
+                      detail: str = "counts", namespace: Optional[str] = None,
+                      threshold: float = DRIFT_ALERT_THRESHOLD) -> list:
+    """Alertmanager v2 payload (a list with one alert) for the drifted accounts.
+
+    By default it carries counts and amounts only. Account display names can
+    contain people's names and the alert lands in a group chat, so they are
+    included only with detail="names". The job log keeps the full detail.
+    """
+    now = now or datetime.now(timezone.utc)
+    drifts = [abs(float(a["drift"])) for a in alerts]
+    n = len(drifts)
+    largest = max(drifts)
+    total = sum(drifts)
+    summary = (f"Reconciliation drift over ${threshold:,.0f} on {n} account(s), corrected")
+    description = (
+        f"The Simplifi to Firefly III sync found {n} account(s) whose Firefly balance "
+        f"was off from Simplifi by ${threshold:,.0f} or more, and corrected them by "
+        f"adjusting the opening balance. Largest absolute drift ${largest:,.2f}, "
+        f"total absolute drift ${total:,.2f}. Missing or duplicate transactions are "
+        f"the usual cause; the finance-sync job log has the per-account detail "
+        f"(ALERT drift lines)."
+    )
+    if detail == "names":
+        listed = "; ".join(f"{a['name']} ${float(a['drift']):+,.2f}" for a in alerts)
+        description += f" Accounts: {listed}."
+    labels = {"alertname": "FinanceReconciliationDrift", "severity": "warning",
+              "job": "finance-sync"}
+    if namespace:
+        labels["namespace"] = namespace
+    return [{
+        "labels": labels,
+        "annotations": {"summary": summary, "description": description},
+        "startsAt": _rfc3339(now),
+        "endsAt": _rfc3339(now + DRIFT_ALERT_DURATION),
+    }]
+
+
+def push_drift_alert(alerts: list) -> bool:
+    """POST the drift alert to $ALERTMANAGER_URL/api/v2/alerts, best effort.
+
+    Does nothing without ALERTMANAGER_URL or without drifted accounts. One
+    attempt with a 10s timeout; a failure is a WARNING and never raises, since
+    the drift is already corrected. The URL is never logged (it may carry
+    credentials). Returns True only when Alertmanager accepted the alert.
+    """
+    base = os.environ.get("ALERTMANAGER_URL", "").strip().rstrip("/")
+    if not base or not alerts:
+        return False
+    try:
+        payload = build_drift_alert(alerts, detail=drift_alert_detail(),
+                                    namespace=os.environ.get("POD_NAMESPACE", "").strip() or None)
+        r = requests.post(f"{base}/api/v2/alerts", json=payload, timeout=ALERTMANAGER_TIMEOUT)
+        if r.status_code >= 400:
+            logger.warning(f"Drift alert not delivered: Alertmanager answered HTTP {r.status_code}")
+            return False
+    except Exception as e:
+        logger.warning(f"Drift alert not delivered: {type(e).__name__}")
+        return False
+    logger.info(f"Drift alert sent to Alertmanager ({len(alerts)} account(s))")
+    return True
+
+
 def main():
     import argparse
     parser = argparse.ArgumentParser(description="Simplifi → Firefly III Sync")
@@ -841,11 +927,14 @@ def main():
         sys.exit(1)
 
     # Post-sync reconciliation: correct any residual drift by adjusting opening balances
-    recon = reconcile_balances(simplifi, firefly, dataset_id, account_map)
+    recon = reconcile_balances(simplifi, firefly, dataset_id, account_map,
+                               alert_threshold=DRIFT_ALERT_THRESHOLD)
     if recon["alerts"]:
         logger.warning(f"Reconciliation alerts ({len(recon['alerts'])} accounts >$100 drift):")
         for a in recon["alerts"]:
             logger.warning(f"  {a['name']}: drifted ${a['drift']:+,.2f}")
+        # Best effort: never changes the exit code.
+        push_drift_alert(recon["alerts"])
     if recon["failures"]:
         logger.error(f"Reconciliation failures ({len(recon['failures'])} accounts):")
         for a in recon["failures"]:
