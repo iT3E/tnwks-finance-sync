@@ -22,7 +22,8 @@
   color: "72ccf3"
   description: >-
     Changes to the unit tests
-# Renovate (tnwks-ops .github/renovate/labels.json5, plus renovate/python here)
+# Renovate (tnwks-ops .github/renovate/labels.json5, plus the language and
+# template labels from app-template's renovate/ presets)
 - name: renovate/container
   color: "ffc300"
 - name: renovate/github-action
@@ -31,6 +32,9 @@
   color: "ffc300"
 - name: renovate/python
   color: "ffc300"
+- name: renovate/template
+  color: "ffc300"
+  description: "app-template update (copier update)"
 # Semantic Type
 - name: type/patch
   color: "FFEC19"
