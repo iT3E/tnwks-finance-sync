@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+"""
+Simplifi → Firefly III Sync Bridge
+Deterministic, idempotent sync with strict schema validation.
+"""
+import json
+import sys
+import os
+import logging
+import hashlib
+import time
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from typing import Optional
+
+import requests
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
+                    stream=sys.stdout)
+logger = logging.getLogger(__name__)
+
+# Paths: all state lives under one base dir, STATE_DIR (default /state).
+# Each file can be overridden on its own. The sync rewrites the Simplifi token
+# file (the refresh token rotates), sync_state.json, account_map.json and
+# category_map.json on every run, so STATE_DIR must be writable and persistent.
+STATE_DIR = Path(os.environ.get("STATE_DIR", "/state"))
+STATE_FILE = Path(os.environ.get("SYNC_STATE_FILE", str(STATE_DIR / "sync_state.json")))
+ACCOUNT_MAP_FILE = Path(os.environ.get("ACCOUNT_MAP_FILE", str(STATE_DIR / "account_map.json")))
+CATEGORY_MAP_FILE = Path(os.environ.get("CATEGORY_MAP_FILE", str(STATE_DIR / "category_map.json")))
+SIMPLIFI_TOKEN_FILE = Path(os.environ.get("SIMPLIFI_TOKEN_FILE", str(STATE_DIR / "simplifi_token.json")))
+
+# Firefly III: FIREFLY_URL (FIREFLY_API_URL is accepted too, for the amazon job's old name)
+FIREFLY_URL = (os.environ.get("FIREFLY_URL") or os.environ.get("FIREFLY_API_URL")
+               or "https://firefly.internal.tnwks.us")
+
+# Simplifi API. Client credentials come from the environment, never the code.
+SIMPLIFI_BASE = "https://services.quicken.com"
+SIMPLIFI_CLIENT_ID = os.environ.get("SIMPLIFI_CLIENT_ID", "")
+SIMPLIFI_CLIENT_SECRET = os.environ.get("SIMPLIFI_CLIENT_SECRET", "")
+SIMPLIFI_REDIRECT_URI = "https://app.simplifimoney.com/login"
+
+
+def firefly_token_source() -> Optional[str]:
+    """Name of the env var that supplies the Firefly token, or None if none is set."""
+    for var in ("FIREFLY_TOKEN", "FIREFLY_TOKEN_FILE", "FIREFLY_TOKEN_PATH"):
+        if os.environ.get(var, "").strip():
+            return var
+    return None
+
+
+def load_firefly_token() -> str:
+    """Firefly III token from FIREFLY_TOKEN, else from the file named by
+    FIREFLY_TOKEN_FILE (or FIREFLY_TOKEN_PATH). The file is either the JSON
+    {"token": "..."} written by the old host setup or the bare token."""
+    token = os.environ.get("FIREFLY_TOKEN", "").strip()
+    if token:
+        return token
+    path = (os.environ.get("FIREFLY_TOKEN_FILE", "").strip()
+            or os.environ.get("FIREFLY_TOKEN_PATH", "").strip())
+    if not path:
+        raise RuntimeError("Set FIREFLY_TOKEN or FIREFLY_TOKEN_FILE")
+    with open(path) as f:
+        raw = f.read().strip()
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    return data["token"] if isinstance(data, dict) else raw
+
+
+def missing_sync_env(need_firefly: bool = True) -> list:
+    """Required env for the sync that is unset (names only, never values)."""
+    missing = [v for v in ("SIMPLIFI_CLIENT_ID", "SIMPLIFI_CLIENT_SECRET")
+               if not os.environ.get(v, "").strip()]
+    if need_firefly and firefly_token_source() is None:
+        missing.append("FIREFLY_TOKEN or FIREFLY_TOKEN_FILE")
+    return missing
+
+
+class SimplifiClient:
+    """Simplifi API client with auto token refresh."""
+
+    def __init__(self, token_file: str):
+        self.token_file = Path(token_file)
+        self.session = requests.Session()
+        self._load_tokens()
+
+    def _load_tokens(self):
+        with open(self.token_file) as f:
+            tokens = json.load(f)
+        self.access_token = tokens["access"]
+        self.refresh_token = tokens["refresh"]
+        self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+
+    def _save_tokens(self):
+        with open(self.token_file, "w") as f:
+            json.dump({"access": self.access_token, "refresh": self.refresh_token}, f, indent=2)
+
+    def refresh(self):
+        """Refresh access token using refresh token."""
+        r = requests.post(f"{SIMPLIFI_BASE}/oauth/token", json={
+            "clientId": SIMPLIFI_CLIENT_ID,
+            "clientSecret": SIMPLIFI_CLIENT_SECRET,
+            "grantType": "refresh_token",
+            "refreshToken": self.refresh_token,
+            "redirectUri": SIMPLIFI_REDIRECT_URI,
+        })
+        r.raise_for_status()
+        data = r.json()
+        self.access_token = data["accessToken"]
+        self.refresh_token = data.get("refreshToken", self.refresh_token)
+        self.session.headers["Authorization"] = f"Bearer {self.access_token}"
+        self._save_tokens()
+        logger.info("Token refreshed successfully")
+
+    def _get_paginated(self, path: str, headers: dict = None, params: dict = None):
+        """Fetch all pages from a paginated endpoint."""
+        all_resources = []
+        next_link = path
+        while next_link:
+            r = self.session.get(f"{SIMPLIFI_BASE}{next_link}",
+                                headers=headers or {}, params=params if next_link == path else None)
+            if r.status_code == 401:
+                logger.info("Token expired, refreshing...")
+                self.refresh()
+                r = self.session.get(f"{SIMPLIFI_BASE}{next_link}",
+                                    headers=headers or {}, params=params if next_link == path else None)
+            r.raise_for_status()
+            data = r.json()
+            all_resources.extend(data["resources"])
+            next_link = data.get("metaData", {}).get("nextLink")
+        return all_resources
+
+    def get_dataset_id(self) -> str:
+        datasets = self._get_paginated("/datasets", params={"limit": 10})
+        return datasets[0]["id"]
+
+    def get_accounts(self, dataset_id: str) -> list:
+        return self._get_paginated("/accounts",
+                                   headers={"Qcs-Dataset-Id": dataset_id},
+                                   params={"limit": 1000})
+
+    def get_transactions(self, dataset_id: str) -> list:
+        return self._get_paginated("/transactions",
+                                   headers={"Qcs-Dataset-Id": dataset_id},
+                                   params={"limit": 1000})
+
+    def get_categories(self, dataset_id: str) -> list:
+        return self._get_paginated("/categories",
+                                   headers={"Qcs-Dataset-Id": dataset_id},
+                                   params={"limit": 1000})
+
+    def get_institution_logins(self, dataset_id: str) -> list:
+        """Get all institution login connections."""
+        return self._get_paginated("/institution-logins",
+                                   headers={"Qcs-Dataset-Id": dataset_id},
+                                   params={"limit": 100})
+
+    def trigger_refresh(self, dataset_id: str, login_id: str) -> str:
+        """Trigger a refresh for a specific institution login. Returns status string."""
+        r = self.session.post(f"{SIMPLIFI_BASE}/institution-logins/{login_id}/refresh",
+                              headers={"Qcs-Dataset-Id": dataset_id})
+        if r.status_code == 401:
+            self.refresh()
+            r = self.session.post(f"{SIMPLIFI_BASE}/institution-logins/{login_id}/refresh",
+                                  headers={"Qcs-Dataset-Id": dataset_id})
+        r.raise_for_status()
+        return r.json().get("status", "UNKNOWN")
+
+    @staticmethod
+    def broken_agg_status(account: dict) -> Optional[str]:
+        """Return the aggregator status if EVERY aggregator on this account reports a
+        non-OK status (e.g. ACCOUNT_NOT_FOUND). Such an account will never refresh, so
+        it must not gate the refresh wait. Added 2026-09-27: a credit card account went
+        ACCOUNT_NOT_FOUND on 2026-08-26 and turned every daily run into a 300s timeout."""
+        aggs = (account.get("cpData") or {}).get("aggregators") or []
+        statuses = [a.get("aggStatus") for a in aggs if a.get("aggStatus")]
+        if statuses and all(s != "OK" for s in statuses):
+            return ",".join(sorted(set(statuses)))
+        return None
+
+    def get_broken_accounts(self, dataset_id: str) -> list:
+        """(name, status, lastSuccessfulRefreshAt) for bank/credit accounts whose
+        aggregator connection is broken."""
+        out = []
+        for a in self.get_accounts(dataset_id):
+            if a.get("type") not in ("BANK", "CREDIT") or a.get("isNotSynced"):
+                continue
+            st = self.broken_agg_status(a)
+            if st:
+                out.append((a.get("name"), st, a.get("lastSuccessfulRefreshAt")))
+        return out
+
+    def get_oldest_refresh_time(self, dataset_id: str,
+                                exclude_login_ids: Optional[set] = None) -> Optional[datetime]:
+        """Get the oldest lastSuccessfulRefreshAt across all connected bank/credit accounts.
+        Ignores INVESTMENT/LOAN accounts which may have stale or broken refresh dates,
+        and accounts whose aggregator connection is broken (see broken_agg_status)."""
+        accounts = self.get_accounts(dataset_id)
+        oldest = None
+        for a in accounts:
+            if a.get("type") not in ("BANK", "CREDIT"):
+                continue
+            if a.get("isNotSynced"):
+                continue
+            if self.broken_agg_status(a):
+                continue
+            # Institutions Simplifi answered ACCEPTED_NO_ACTION ("already fresh") are
+            # not re-polled, so their timestamp stays < started_at forever. Added
+            # 2026-10-04: every post-9/27 timeout coincided with >=1 already-fresh login.
+            if exclude_login_ids and str(a.get("institutionLoginId")) in exclude_login_ids:
+                continue
+            ts = a.get("lastSuccessfulRefreshAt")
+            if ts:
+                try:
+                    dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                    if oldest is None or dt < oldest:
+                        oldest = dt
+                except (ValueError, TypeError):
+                    pass
+        return oldest
+
+    def get_bank_institution_login_ids(self, dataset_id: str) -> set:
+        """Get institution login IDs that have at least one BANK or CREDIT account."""
+        accounts = self.get_accounts(dataset_id)
+        login_ids = set()
+        for a in accounts:
+            if a.get("type") in ("BANK", "CREDIT") and a.get("institutionLoginId"):
+                login_ids.add(str(a["institutionLoginId"]))
+        return login_ids
+
+
+# Login IDs that Simplifi reported as already fresh on this run (excluded from wait gate).
+FRESH_LOGIN_IDS: set = set()
+
+
+def trigger_all_refreshes(simplifi: SimplifiClient, dataset_id: str):
+    """Trigger refresh for institution logins that have bank/credit accounts.
+    Skips investment-only institutions which may have stale/broken connections."""
+    logins = simplifi.get_institution_logins(dataset_id)
+    bank_login_ids = simplifi.get_bank_institution_login_ids(dataset_id)
+
+    connected = [l for l in logins if l.get("isConnected")]
+    # Only refresh institutions that have bank/credit accounts
+    bank_connected = [l for l in connected if str(l["id"]) in bank_login_ids]
+    invest_only = len(connected) - len(bank_connected)
+
+    logger.info(f"Triggering refresh for {len(bank_connected)} bank/credit institutions (skipping {invest_only} investment-only)...")
+
+    triggered = 0
+    already_fresh = 0
+    for login in bank_connected:
+        lid = login["id"]
+        name = login.get("name", "Unknown")
+        try:
+            status = simplifi.trigger_refresh(dataset_id, lid)
+            if status == "ACCEPTED_NO_ACTION":
+                already_fresh += 1
+                FRESH_LOGIN_IDS.add(str(lid))
+            else:
+                triggered += 1
+                logger.info(f"  {name}: {status}")
+        except Exception as e:
+            logger.warning(f"  {name}: refresh failed: {e}")
+
+    logger.info(f"Refresh: {triggered} triggered, {already_fresh} already fresh")
+    return triggered
+
+
+def wait_for_refresh(simplifi: SimplifiClient, dataset_id: str,
+                     started_at: datetime, timeout_secs: int = 300, poll_secs: int = 15):
+    """Wait until all bank/credit accounts have refreshed after started_at."""
+    deadline = time.time() + timeout_secs
+    logger.info(f"Waiting for refreshes to complete (timeout {timeout_secs}s)...")
+
+    # Broken connections never refresh; surface them loudly instead of letting
+    # them masquerade as a slow refresh.
+    try:
+        for name, status, last_ok in simplifi.get_broken_accounts(dataset_id):
+            logger.warning(f"BROKEN CONNECTION (excluded from wait): {name} "
+                           f"aggStatus={status} last successful refresh {last_ok}")
+    except Exception as e:
+        logger.warning(f"Could not check for broken connections: {e}")
+
+    while time.time() < deadline:
+        oldest = simplifi.get_oldest_refresh_time(dataset_id, exclude_login_ids=FRESH_LOGIN_IDS)
+        if oldest and oldest > started_at:
+            logger.info(f"All refreshes complete. Oldest refresh: {oldest.isoformat()}")
+            return True
+        time.sleep(poll_secs)
+        remaining = int(deadline - time.time())
+        logger.info(f"  Still waiting... oldest refresh: {oldest.isoformat() if oldest else 'unknown'} (timeout in {remaining}s)")
+
+    logger.warning(f"Refresh wait timed out after {timeout_secs}s")
+    return False
+
+
+class FireflyClient:
+    """Firefly III API client."""
+
+    def __init__(self, base_url: str, token: str):
+        self.base_url = base_url.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        })
+
+    def get(self, path: str, params: dict = None) -> dict:
+        r = self.session.get(f"{self.base_url}/api/v1{path}", params=params)
+        r.raise_for_status()
+        return r.json()
+
+    def post(self, path: str, data: dict) -> dict:
+        r = self.session.post(f"{self.base_url}/api/v1{path}", json=data)
+        if r.status_code >= 400:
+            logger.error(f"POST {path} failed: {r.status_code} {r.text[:500]}")
+        r.raise_for_status()
+        return r.json()
+
+    def put(self, path: str, data: dict) -> dict:
+        r = self.session.put(f"{self.base_url}/api/v1{path}", json=data)
+        r.raise_for_status()
+        return r.json()
+
+    def search_transactions(self, external_id: str) -> list:
+        """Search for transactions by external_id."""
+        r = self.session.get(f"{self.base_url}/api/v1/search/transactions",
+                            params={"query": f'external_id:"{external_id}"', "limit": 5})
+        r.raise_for_status()
+        return r.json().get("data", [])
+
+    def create_account(self, name: str, account_type: str, account_role: str = "defaultAsset",
+                       currency: str = "USD",
+                       opening_balance: float = 0, opening_balance_date: str = None,
+                       credit_card_type: str = None, monthly_payment_date: str = None) -> dict:
+        data = {
+            "name": name,
+            "type": account_type,
+            "currency_code": currency,
+            "account_role": account_role,
+        }
+        if account_role == "ccAsset":
+            data["credit_card_type"] = credit_card_type or "monthlyFull"
+            data["monthly_payment_date"] = monthly_payment_date or "2026-04-01"
+        if opening_balance and opening_balance_date:
+            data["opening_balance"] = str(opening_balance)
+            data["opening_balance_date"] = opening_balance_date
+        return self.post("/accounts", data)
+
+    def create_transaction(self, txn: dict) -> dict:
+        return self.post("/transactions", txn)
+
+
+# Schema validation for Simplifi transactions
+REQUIRED_TXN_FIELDS = {"id", "accountId", "amount", "type"}
+EXPECTED_TXN_FIELDS = {"id", "clientId", "userModifiedAt", "createdAt", "modifiedAt",
+                        "dbVersion", "source", "accountId", "postedOn", "payee", "coa",
+                        "amount", "state", "matchState", "type"}
+
+
+def validate_transaction(txn: dict) -> bool:
+    """Validate a Simplifi transaction has required fields."""
+    missing = REQUIRED_TXN_FIELDS - set(txn.keys())
+    if missing:
+        logger.error(f"Transaction {txn.get('id', '?')} missing required fields: {missing}")
+        return False
+    return True
+
+
+def simplifi_type_to_firefly(account_type: str, subtype: str = None) -> str:
+    """Map Simplifi account type to Firefly III account type."""
+    mapping = {
+        "BANK": "asset",
+        "CREDIT": "asset",  # Firefly treats CC as asset with negative balance
+        "INVESTMENT": "asset",
+        "LOAN": "asset",  # Liability tracked as asset with negative balance
+        "REAL_ESTATE": "asset",
+        "GOAL": "asset",
+    }
+    return mapping.get(account_type, "asset")
+
+
+def simplifi_account_role(account_type: str, subtype: str = None) -> str:
+    """Map to Firefly III account role."""
+    if account_type == "CREDIT":
+        return "ccAsset"
+    if subtype in ("CHECKING",):
+        return "defaultAsset"
+    if subtype in ("SAVINGS",):
+        return "savingAsset"
+    return "defaultAsset"
+
+
+def load_state() -> dict:
+    if STATE_FILE.exists():
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    return {"last_sync": None, "synced_ids": [], "account_map": {}, "category_map": {}}
+
+
+def save_state(state: dict):
+    with open(STATE_FILE, "w") as f:
+        json.dump(state, f, indent=2)
+
+
+# Account types where transactions should NOT be synced (balance-only tracking)
+# Investment transactions (share buys/sells/rebalances) don't map to income/expense.
+# Loan accounts only need balance tracking.
+BALANCE_ONLY_TYPES = {"INVESTMENT", "LOAN"}
+
+
+def sync_accounts(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: str) -> tuple:
+    """Sync accounts from Simplifi to Firefly. Returns (simplifi_id → firefly_id map, balance_only_account_ids set)."""
+    logger.info("Syncing accounts...")
+
+    # Load existing map
+    account_map = {}
+    if ACCOUNT_MAP_FILE.exists():
+        with open(ACCOUNT_MAP_FILE) as f:
+            account_map = json.load(f)
+
+    s_accounts = simplifi.get_accounts(dataset_id)
+    logger.info(f"Simplifi accounts: {len(s_accounts)}")
+
+    # Get existing Firefly accounts
+    f_accounts = firefly.get("/accounts", params={"limit": 100, "type": "asset"})
+    f_by_name = {a["attributes"]["name"]: a["id"] for a in f_accounts.get("data", [])}
+
+    created = 0
+    skipped = 0
+
+    for sa in s_accounts:
+        sid = str(sa["id"])
+
+        # Skip disconnected / inactive
+        if not sa.get("isConnected", True) and sa.get("onlineBalance") is None:
+            skipped += 1
+            continue
+
+        if sid in account_map:
+            continue  # Already mapped
+
+        name = sa.get("name", "Unknown")
+        atype = sa.get("type", "BANK")
+        subtype = sa.get("subType", "")
+        # NOTE: We intentionally use opening_balance=0 here. The account's true
+        # balance is built from synced transaction history. Using today's
+        # onlineBalance as the opening balance double-counts history because
+        # transactions from years ago then get added on top of it, drifting
+        # the balance permanently. Any residual gap between Firefly and
+        # Simplifi is caught + corrected by reconcile_balances() below.
+        balance = 0
+        _online_ref = sa.get("onlineBalance") or sa.get("currentBalanceAsOf") or 0  # noqa: F841  (kept for logging)
+
+        # Check if already exists in Firefly by name
+        if name in f_by_name:
+            account_map[sid] = f_by_name[name]
+            logger.info(f"  Mapped existing: {name} → {f_by_name[name]}")
+            continue
+
+        # Create in Firefly
+        try:
+            ff_type = simplifi_type_to_firefly(atype, subtype)
+            role = simplifi_account_role(atype, subtype)
+
+            result = firefly.create_account(
+                name=name,
+                account_type=ff_type,
+                account_role=role,
+                opening_balance=balance,
+                opening_balance_date=datetime.now().strftime("%Y-%m-%d"),
+            )
+            ff_id = result["data"]["id"]
+            account_map[sid] = ff_id
+            created += 1
+            logger.info(f"  Created: {name} (${balance:,.2f}) → {ff_id}")
+        except Exception as e:
+            logger.error(f"  Failed to create account {name}: {e}")
+
+    # Save map
+    with open(ACCOUNT_MAP_FILE, "w") as f:
+        json.dump(account_map, f, indent=2)
+
+    # Build set of Simplifi account IDs that are balance-only (no transaction sync)
+    balance_only_ids = set()
+    for sa in s_accounts:
+        if sa.get("type", "") in BALANCE_ONLY_TYPES:
+            balance_only_ids.add(str(sa["id"]))
+
+    logger.info(f"Accounts: {created} created, {skipped} skipped, {len(account_map)} total mapped, {len(balance_only_ids)} balance-only")
+    return account_map, balance_only_ids
+
+
+def sync_categories(simplifi: SimplifiClient, firefly: FireflyClient, dataset_id: str) -> dict:
+    """Build category name map (Simplifi category ID → name)."""
+    logger.info("Syncing categories...")
+
+    s_cats = simplifi.get_categories(dataset_id)
+    cat_map = {str(c["id"]): c["name"] for c in s_cats}
+
+    with open(CATEGORY_MAP_FILE, "w") as f:
+        json.dump(cat_map, f, indent=2)
+
+    logger.info(f"Categories: {len(cat_map)} mapped")
+    return cat_map
+
+
+def sync_transactions(simplifi: SimplifiClient, firefly: FireflyClient,
+                       dataset_id: str, account_map: dict, category_map: dict,
+                       balance_only_ids: set = None,
+                       skip_pending: bool = True):
+    """Sync transactions from Simplifi to Firefly III."""
+    logger.info("Syncing transactions...")
+    if balance_only_ids is None:
+        balance_only_ids = set()
+
+    state = load_state()
+    synced_ids = set(state.get("synced_ids", []))
+
+    s_txns = simplifi.get_transactions(dataset_id)
+    logger.info(f"Simplifi transactions: {len(s_txns)}")
+
+    created = 0
+    skipped = 0
+    errors = 0
+    validation_failures = 0
+
+    for txn in s_txns:
+        # Validate schema
+        if not validate_transaction(txn):
+            validation_failures += 1
+            if validation_failures > 10:
+                logger.critical("Too many validation failures! HALTING sync.")
+                save_state({"last_sync": datetime.now(timezone.utc).isoformat(),
+                           "synced_ids": list(synced_ids), "errors": errors,
+                           "halted": True, "reason": "schema_validation"})
+                sys.exit(1)
+            continue
+
+        sid = str(txn["id"])
+
+        # Skip pending if configured
+        if skip_pending and txn.get("state") == "PENDING":
+            skipped += 1
+            continue
+
+        # Skip future scheduled transactions
+        posted = txn.get("postedOn", "")
+        if posted and posted > datetime.now().strftime("%Y-%m-%d"):
+            skipped += 1
+            continue
+
+        # Skip if already synced
+        if sid in synced_ids:
+            skipped += 1
+            continue
+
+        # Skip $0 transactions (e.g. portfolio rebalance events)
+        amount = txn.get("amount", 0)
+        if amount == 0:
+            skipped += 1
+            continue
+
+        # Map account
+        acct_id = str(txn.get("accountId", ""))
+
+        # Skip investment/loan accounts — balance-only tracking
+        if acct_id in balance_only_ids:
+            skipped += 1
+            continue
+
+        ff_acct_id = account_map.get(acct_id)
+        if not ff_acct_id:
+            skipped += 1
+            continue
+
+        # Map category
+        cat_name = None
+        coa = txn.get("coa", {})
+        if isinstance(coa, dict) and coa.get("type") == "CATEGORY":
+            cat_name = category_map.get(str(coa.get("id", "")))
+
+        # Build Firefly transaction
+        payee = txn.get("payee", "Unknown")
+        date = txn.get("postedOn", datetime.now().strftime("%Y-%m-%d"))
+
+        # Determine transaction type
+        if amount >= 0:
+            # Income / deposit
+            ff_txn = {
+                "transactions": [{
+                    "type": "deposit",
+                    "date": date,
+                    "amount": str(abs(amount)),
+                    "description": payee,
+                    "destination_id": str(ff_acct_id),
+                    "source_name": payee,
+                    "category_name": cat_name,
+                    "external_id": sid,
+                }]
+            }
+        else:
+            # Expense / withdrawal
+            ff_txn = {
+                "transactions": [{
+                    "type": "withdrawal",
+                    "date": date,
+                    "amount": str(abs(amount)),
+                    "description": payee,
+                    "source_id": str(ff_acct_id),
+                    "destination_name": payee,
+                    "category_name": cat_name,
+                    "external_id": sid,
+                }]
+            }
+
+        try:
+            # Belt-and-suspenders idempotency: check Firefly by external_id
+            # before creating. This protects against sync_state.json getting
+            # corrupted or reset.
+            existing = firefly.search_transactions(sid)
+            if existing:
+                synced_ids.add(sid)
+                skipped += 1
+                continue
+
+            firefly.create_transaction(ff_txn)
+            synced_ids.add(sid)
+            created += 1
+            if created % 100 == 0:
+                logger.info(f"  Progress: {created} created, {skipped} skipped...")
+                # Periodic state save
+                save_state({"last_sync": datetime.now(timezone.utc).isoformat(),
+                           "synced_ids": list(synced_ids)})
+        except requests.exceptions.HTTPError as e:
+            if "Duplicate" in str(e) or "duplicate" in str(getattr(e, 'response', {}).text if hasattr(e, 'response') else ''):
+                synced_ids.add(sid)
+                skipped += 1
+            else:
+                errors += 1
+                logger.error(f"  Failed txn {sid} ({payee}): {e}")
+                if errors > 50:
+                    logger.critical("Too many errors! HALTING sync.")
+                    break
+        except Exception as e:
+            errors += 1
+            logger.error(f"  Failed txn {sid}: {e}")
+
+    # Save final state
+    save_state({
+        "last_sync": datetime.now(timezone.utc).isoformat(),
+        "synced_ids": list(synced_ids),
+        "stats": {"created": created, "skipped": skipped, "errors": errors,
+                  "validation_failures": validation_failures}
+    })
+
+    logger.info(f"Transactions: {created} created, {skipped} skipped, {errors} errors, {validation_failures} validation failures")
+
+
+def reconcile_balances(simplifi: SimplifiClient, firefly: FireflyClient,
+                       dataset_id: str, account_map: dict,
+                       alert_threshold: float = 100.0) -> dict:
+    """Post-sync reconciliation: compare Firefly account balances to Simplifi truth.
+
+    For each mapped account, adjust the Firefly opening_balance so the account's
+    current balance matches Simplifi's currentBalanceAsOf. This auto-heals any drift
+    from missing/extra transactions without touching the transaction history itself.
+
+    Reports per-account drift. If any account's drift exceeded alert_threshold before
+    correction, that's returned in the summary so the caller can escalate.
+
+    Only reconciles BANK and CREDIT accounts. INVESTMENT/LOAN/REAL_ESTATE are
+    balance-only and use a different mechanism.
+    """
+    logger.info("Reconciling balances against Simplifi...")
+
+    s_accounts = simplifi.get_accounts(dataset_id)
+    s_by_id = {str(a["id"]): a for a in s_accounts}
+
+    stats = {"checked": 0, "in_sync": 0, "corrected": 0, "alerts": [], "failures": []}
+
+    for s_id, ff_id in account_map.items():
+        sa = s_by_id.get(s_id)
+        if not sa:
+            continue
+        if sa.get("type") not in ("BANK", "CREDIT"):
+            continue
+
+        # Simplifi truth: prefer currentBalanceAsOf (settled), fall back to onlineBalance
+        truth = sa.get("currentBalanceAsOf")
+        if truth is None:
+            truth = sa.get("onlineBalance")
+        if truth is None:
+            continue
+
+        try:
+            acct = firefly.get(f"/accounts/{ff_id}")
+        except Exception as e:
+            logger.warning(f"  Could not fetch Firefly account {ff_id}: {e}")
+            continue
+
+        attr = acct["data"]["attributes"]
+        ff_balance = float(attr["current_balance"])
+        drift = ff_balance - truth
+        stats["checked"] += 1
+
+        if abs(drift) < 0.01:
+            stats["in_sync"] += 1
+            continue
+
+        # Compute corrective opening_balance
+        current_open = float(attr.get("opening_balance") or 0)
+        # txn_sum = ff_balance - current_open ; new_open = truth - txn_sum
+        new_open = truth - (ff_balance - current_open)
+        open_date_raw = attr.get("opening_balance_date")
+        open_date = (open_date_raw or datetime.now(timezone.utc).strftime("%Y-%m-%d"))[:10]
+
+        try:
+            if abs(new_open) < 0.005:
+                # Firefly refuses to set opening_balance to exactly 0 while an
+                # opening balance transaction exists. Use $0.01 nudge if needed,
+                # or delete the opening balance txn to reach true zero. Nudge is
+                # safer and imperceptible.
+                new_open = 0.01 if truth >= 0 else -0.01
+
+            firefly.put(f"/accounts/{ff_id}", {
+                "opening_balance": f"{new_open:.2f}",
+                "opening_balance_date": open_date,
+            })
+            stats["corrected"] += 1
+            if abs(drift) >= alert_threshold:
+                stats["alerts"].append({
+                    "name": attr["name"], "drift": round(drift, 2),
+                    "opening_before": current_open, "opening_after": round(new_open, 2),
+                })
+                logger.warning(f"  ALERT drift ${drift:+,.2f}: {attr['name']} "
+                               f"(opening {current_open:.2f} -> {new_open:.2f})")
+            else:
+                logger.info(f"  Corrected ${drift:+,.2f}: {attr['name']}")
+        except Exception as e:
+            stats["failures"].append({"name": attr["name"], "drift": round(drift, 2), "error": str(e)})
+            logger.error(f"  Failed to reconcile {attr['name']}: {e}")
+
+    logger.info(
+        f"Reconciliation: {stats['in_sync']}/{stats['checked']} in sync, "
+        f"{stats['corrected']} corrected, {len(stats['alerts'])} alerts, {len(stats['failures'])} failures"
+    )
+    return stats
+
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Simplifi → Firefly III Sync")
+    parser.add_argument("--refresh", action="store_true",
+                        help="Trigger Simplifi bank refresh and wait for completion before syncing")
+    parser.add_argument("--refresh-only", action="store_true",
+                        help="Only trigger refresh (no sync). Use as a pre-job 5 min before sync.")
+    parser.add_argument("--refresh-timeout", type=int, default=300,
+                        help="Max seconds to wait for refresh (default: 300)")
+    args = parser.parse_args()
+
+    # Fail fast on missing configuration, before touching Simplifi.
+    missing = missing_sync_env(need_firefly=not args.refresh_only)
+    if missing:
+        logger.critical(f"Missing required environment: {', '.join(missing)}")
+        sys.exit(2)
+
+    # Load configs
+    simplifi_token_file = str(SIMPLIFI_TOKEN_FILE)
+    firefly_url = FIREFLY_URL
+
+    # Init Simplifi client
+    simplifi = SimplifiClient(simplifi_token_file)
+    simplifi.refresh()
+    dataset_id = simplifi.get_dataset_id()
+    logger.info(f"Simplifi dataset: {dataset_id}")
+
+    # Trigger bank refresh if requested
+    if args.refresh or args.refresh_only:
+        refresh_start = datetime.now(timezone.utc)
+        triggered = trigger_all_refreshes(simplifi, dataset_id)
+
+        if triggered > 0:
+            # Wait for refreshes to land
+            ok = wait_for_refresh(simplifi, dataset_id, refresh_start,
+                                  timeout_secs=args.refresh_timeout)
+            if not ok:
+                logger.warning("Proceeding with potentially stale data")
+        else:
+            logger.info("All institutions already fresh — no wait needed")
+
+        if args.refresh_only:
+            logger.info("Refresh-only mode — skipping sync")
+            return
+
+    # Init Firefly client
+    firefly_token = load_firefly_token()
+    firefly = FireflyClient(firefly_url, firefly_token)
+
+    # Verify connectivity
+    about = firefly.get("/about")
+    logger.info(f"Firefly III v{about['data']['version']} connected")
+
+    # Sync
+    category_map = sync_categories(simplifi, firefly, dataset_id)
+    account_map, balance_only_ids = sync_accounts(simplifi, firefly, dataset_id)
+    sync_transactions(simplifi, firefly, dataset_id, account_map, category_map, balance_only_ids)
+
+    # Post-sync reconciliation: correct any residual drift by adjusting opening balances
+    recon = reconcile_balances(simplifi, firefly, dataset_id, account_map)
+    if recon["alerts"]:
+        logger.warning(f"Reconciliation alerts ({len(recon['alerts'])} accounts >$100 drift):")
+        for a in recon["alerts"]:
+            logger.warning(f"  {a['name']}: drifted ${a['drift']:+,.2f}")
+    if recon["failures"]:
+        logger.error(f"Reconciliation failures ({len(recon['failures'])} accounts):")
+        for a in recon["failures"]:
+            logger.error(f"  {a['name']}: {a['error']}")
+
+    logger.info("Sync complete!")
+
+
+if __name__ == "__main__":
+    main()

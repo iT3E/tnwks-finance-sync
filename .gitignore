@@ -1,0 +1,18 @@
+# Code only in this repo. State and secrets never get committed.
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*token*.json
+account_map.json
+category_map.json
+sync_state.json
+output/
+logs/
+*.bak*
+*.log

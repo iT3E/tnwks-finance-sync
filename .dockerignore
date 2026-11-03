@@ -1,0 +1,15 @@
+# Deny everything, then allow only what the Dockerfile copies.
+**
+!Dockerfile
+!entrypoint.sh
+!sync_bridge.py
+!selfcheck.py
+!constraints.txt
+!amazon/requirements.txt
+!amazon/main.py
+!amazon/config.py
+!amazon/db.py
+!amazon/classifier.py
+!amazon/matcher.py
+!amazon/scraper.py
+!amazon/writer.py

@@ -1,0 +1,190 @@
+"""Amazon Scraper — pulls order and transaction history using the amazon-orders library.
+
+Authenticates via environment variables: AMAZON_USERNAME, AMAZON_PASSWORD, AMAZON_OTP_SECRET_KEY.
+Stores orders, items, and transactions in SQLite.
+"""
+
+import json
+import logging
+import os
+from datetime import datetime
+
+from amazonorders.conf import AmazonOrdersConfig
+from amazonorders.orders import AmazonOrders
+from amazonorders.session import AmazonSession
+from amazonorders.transactions import AmazonTransactions
+
+import config
+import db
+
+logger = logging.getLogger(__name__)
+
+
+def _get_session() -> AmazonSession:
+    """Create and authenticate an Amazon session using env vars."""
+    username = os.environ.get(config.AMAZON_USERNAME_VAR)
+    password = os.environ.get(config.AMAZON_PASSWORD_VAR)
+    otp_secret = os.environ.get(config.AMAZON_OTP_SECRET_VAR)
+
+    if not username or not password:
+        raise RuntimeError(
+            f"Set {config.AMAZON_USERNAME_VAR} and {config.AMAZON_PASSWORD_VAR} environment variables"
+        )
+
+    # Keep the library's config, cookie jar and debug output under STATE_DIR
+    # instead of ~/.config/amazonorders and ./output.
+    amazon_config = AmazonOrdersConfig(
+        config_path=str(config.AMAZONORDERS_CONFIG_DIR / "config.yml"),
+        data={
+            "output_dir": str(config.OUTPUT_DIR),
+            "cookie_jar_path": str(config.AMAZONORDERS_CONFIG_DIR / "cookies.json"),
+        },
+    )
+    session = AmazonSession(
+        username=username,
+        password=password,
+        otp_secret_key=otp_secret or None,
+        config=amazon_config,
+    )
+    session.login()
+    logger.info("Amazon session authenticated for %s", username)
+    return session
+
+
+def _serialize_order(order) -> str:
+    """Serialize an order to JSON for storage, handling non-serializable fields."""
+    data = {
+        "order_number": order.order_number,
+        "grand_total": order.grand_total,
+        "order_placed_date": str(order.order_placed_date) if order.order_placed_date else None,
+        "payment_method": order.payment_method,
+        "payment_method_last_4": order.payment_method_last_4,
+        "items": [
+            {
+                "title": item.title,
+                "price": item.price,
+                "quantity": item.quantity,
+                "link": item.link,
+                "image_link": item.image_link,
+                "seller": item.seller.name if item.seller else None,
+            }
+            for item in (order.items or [])
+        ],
+    }
+    return json.dumps(data, default=str)
+
+
+def run_scraper(year: int = None, time_filter: str = None, full_details: bool = False) -> dict:
+    """Scrape Amazon orders and transactions.
+
+    Args:
+        year: Specific year to fetch orders for. Defaults to current year.
+        time_filter: Time filter string (e.g., "last30", "months-3").
+        full_details: If True, fetch full details per order (slow — 1 request per order).
+
+    Returns:
+        Summary dict with counts.
+    """
+    logger.info("Starting Amazon scrape (year=%s, time_filter=%s, full_details=%s)",
+                year, time_filter, full_details)
+
+    session = _get_session()
+    results = {"orders": 0, "items": 0, "transactions": 0, "errors": 0}
+
+    # --- Scrape Orders ---
+    try:
+        amazon_orders = AmazonOrders(session)
+        kwargs = {"full_details": full_details}
+        if time_filter:
+            kwargs["time_filter"] = time_filter
+        elif year:
+            kwargs["year"] = year
+        else:
+            kwargs["year"] = datetime.now().year
+
+        logger.info("Fetching order history with %s", kwargs)
+        orders = amazon_orders.get_order_history(**kwargs)
+        logger.info("Fetched %d orders from Amazon", len(orders))
+
+        with db.get_db() as conn:
+            for order in orders:
+                try:
+                    order_date = str(order.order_placed_date) if order.order_placed_date else None
+                    raw_json = _serialize_order(order)
+
+                    # payment_method_last_4 is an int from the library, convert to str
+                    last_4 = str(order.payment_method_last_4) if order.payment_method_last_4 else None
+
+                    db.upsert_order(
+                        conn,
+                        order_number=order.order_number,
+                        order_date=order_date,
+                        grand_total=order.grand_total,
+                        payment_method=order.payment_method,
+                        payment_last_4=last_4,
+                        raw_json=raw_json,
+                    )
+                    results["orders"] += 1
+
+                    for item in (order.items or []):
+                        seller_name = item.seller.name if item.seller else None
+                        db.insert_item(
+                            conn,
+                            order_number=order.order_number,
+                            title=item.title,
+                            price=item.price,
+                            quantity=item.quantity,
+                            seller=seller_name,
+                            link=item.link,
+                            image_link=item.image_link,
+                        )
+                        results["items"] += 1
+
+                except Exception as e:
+                    logger.error("Error processing order %s: %s",
+                                 getattr(order, "order_number", "UNKNOWN"), e)
+                    results["errors"] += 1
+
+    except Exception as e:
+        logger.error("Failed to fetch orders: %s", e)
+        results["errors"] += 1
+
+    # --- Scrape Transactions ---
+    try:
+        amazon_txns = AmazonTransactions(session)
+        logger.info("Fetching Amazon transactions...")
+        transactions = amazon_txns.get_transactions()
+        logger.info("Fetched %d transactions from Amazon", len(transactions))
+
+        with db.get_db() as conn:
+            for txn in transactions:
+                try:
+                    completed_date = str(txn.completed_date) if txn.completed_date else None
+                    db.insert_transaction(
+                        conn,
+                        order_number=txn.order_number,
+                        completed_date=completed_date,
+                        grand_total=abs(txn.grand_total) if txn.grand_total else None,
+                        payment_method=txn.payment_method,
+                        seller=txn.seller,
+                        is_refund=txn.is_refund,
+                    )
+                    results["transactions"] += 1
+
+                except Exception as e:
+                    logger.error("Error processing transaction for order %s: %s",
+                                 getattr(txn, "order_number", "UNKNOWN"), e)
+                    results["errors"] += 1
+
+    except Exception as e:
+        logger.error("Failed to fetch transactions: %s", e)
+        results["errors"] += 1
+
+    # Log sync result
+    status = "success" if results["errors"] == 0 else "partial"
+    with db.get_db() as conn:
+        db.log_sync(conn, results["orders"], results["items"], results["transactions"],
+                     status, json.dumps(results))
+
+    logger.info("Scrape complete: %s", results)
+    return results

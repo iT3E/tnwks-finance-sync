@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Fail if a built image's filesystem contains state or secret files: *.db,
+# *.sqlite*, .env, *token*.json, account_map.json, category_map.json or
+# sync_state.json. Paths under site-packages are ignored (libraries ship test
+# fixtures). Prints only the offending paths, never file contents.
+#
+#   bin/image-data-guard IMAGE
+set -euo pipefail
+
+image="${1:?usage: image-data-guard IMAGE}"
+cid="$(docker create "${image}")"
+trap 'docker rm -f "${cid}" >/dev/null 2>&1 || true' EXIT
+
+pattern='(^|/)([^/]*\.(db|sqlite|sqlite3)|\.env|[^/]*token[^/]*\.json|account_map\.json|category_map\.json|sync_state\.json)$'
+
+files="$(docker export "${cid}" | tar -t)"
+count="$(wc -l <<<"${files}")"
+hits="$(grep -v -E '(^|/)site-packages/' <<<"${files}" | grep -i -E "${pattern}" || true)"
+
+if [[ -n "${hits}" ]]; then
+  echo "image-data-guard: forbidden files in ${image}:" >&2
+  while IFS= read -r h; do echo "  ${h}"; done <<<"${hits}" >&2
+  exit 1
+fi
+echo "image-data-guard: clean (${count} paths checked in ${image})"
