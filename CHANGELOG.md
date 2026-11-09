@@ -3,6 +3,12 @@
 Notable changes to this repository, newest first. Each PR adds a Changie
 fragment under `.changes/unreleased/`; merging to `main` releases them.
 
+## v0.2.3 - 2026-11-09
+
+### Fixed
+
+* Dependency updates: feat(python): update amazon-orders to 4.12.0 (#17)
+
 ## v0.2.2 - 2026-11-09
 
 ### Fixed
