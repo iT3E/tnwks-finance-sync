@@ -1,7 +1,7 @@
 # Full dependency set, frozen from the host venv the jobs ran on (2026-11-02).
 # amazoncaptcha caps pillow<9.6 and requests<2.31. psycopg added for v0.2.0
 # (Postgres state).
-amazon-orders==4.0.18
+amazon-orders==4.12.0
 amazoncaptcha==0.5.11
 beautifulsoup4==4.14.3
 certifi==2026.2.25
