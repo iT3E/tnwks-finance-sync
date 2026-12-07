@@ -2,7 +2,7 @@
 
 # Base image pinned by tag and digest (Debian 13 "trixie", Python 3.12, same
 # minor as the host venv the jobs ran on).
-ARG PYTHON_IMAGE=python:3.12.16-slim-trixie@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+ARG PYTHON_IMAGE=python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 # ---- build ----
 # Pillow 9.5.0 (capped <9.6 by amazoncaptcha) has no cp312 wheel, so build the
