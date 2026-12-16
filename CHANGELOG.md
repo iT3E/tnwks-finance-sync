@@ -3,6 +3,12 @@
 Notable changes to this repository, newest first. Each PR adds a Changie
 fragment under `.changes/unreleased/`; merging to `main` releases them.
 
+## v0.2.10 - 2026-12-16
+
+### Fixed
+
+* Dependency updates: feat(python): update beautifulsoup4 to 4.15.0 (#19)
+
 ## v0.2.9 - 2026-12-16
 
 ### Fixed
