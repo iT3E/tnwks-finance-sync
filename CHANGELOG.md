@@ -3,6 +3,12 @@
 Notable changes to this repository, newest first. Each PR adds a Changie
 fragment under `.changes/unreleased/`; merging to `main` releases them.
 
+## v0.2.9 - 2026-12-16
+
+### Fixed
+
+* Dependency updates: feat(python): update certifi to 2026.11.20 (#20)
+
 ## v0.2.8 - 2026-12-15
 
 ### Fixed
