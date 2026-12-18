@@ -30,7 +30,7 @@ jobs:
     name: python
     permissions:
       contents: read
-    uses: iT3E/github-workflows/.github/workflows/python.yaml@815395f0134e8420cfba7e023ff02d7f22c1bb93 # v1.15.0
+    uses: iT3E/github-workflows/.github/workflows/python.yaml@edf53719afce427ef6b6d8793d728ac725856d68 # v1.16.1
     with:
       python-version: "3.12"
 
@@ -40,7 +40,7 @@ jobs:
     permissions:
       contents: read
       packages: write
-    uses: iT3E/github-workflows/.github/workflows/image.yaml@815395f0134e8420cfba7e023ff02d7f22c1bb93 # v1.15.0
+    uses: iT3E/github-workflows/.github/workflows/image.yaml@edf53719afce427ef6b6d8793d728ac725856d68 # v1.16.1
     with:
       push-main: false
       privacy-gate: history
