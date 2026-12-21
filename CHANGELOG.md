@@ -3,6 +3,12 @@
 Notable changes to this repository, newest first. Each PR adds a Changie
 fragment under `.changes/unreleased/`; merging to `main` releases them.
 
+## v0.2.12 - 2026-12-21
+
+### Fixed
+
+* Dependency updates: feat(python): update pyotp to 2.12.5 (#40)
+
 ## v0.2.11 - 2026-12-21
 
 ### Fixed
