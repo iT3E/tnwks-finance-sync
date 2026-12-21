@@ -9,7 +9,7 @@ charset-normalizer==3.5.3
 click==8.5.1
 idna==3.22
 Pillow==9.5.0
-pyotp==2.9.0
+pyotp==2.12.5
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.4
 psycopg==3.3.7
