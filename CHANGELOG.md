@@ -3,6 +3,12 @@
 Notable changes to this repository, newest first. Each PR adds a Changie
 fragment under `.changes/unreleased/`; merging to `main` releases them.
 
+## v0.2.16 - 2026-12-28
+
+### Fixed
+
+* Dependency updates: fix(python): update python-dotenv to 1.2.5 (#44)
+
 ## v0.2.15 - 2026-12-28
 
 ### Fixed
