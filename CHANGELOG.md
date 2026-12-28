@@ -3,6 +3,12 @@
 Notable changes to this repository, newest first. Each PR adds a Changie
 fragment under `.changes/unreleased/`; merging to `main` releases them.
 
+## v0.2.17 - 2026-12-28
+
+### Fixed
+
+* Dependency updates: feat(python): update urllib3 to 2.8.1 (#45)
+
 ## v0.2.16 - 2026-12-28
 
 ### Fixed
