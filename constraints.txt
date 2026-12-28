@@ -12,7 +12,7 @@ Pillow==9.5.0
 pyotp==2.12.5
 python-dateutil==2.9.0.post0
 python-dotenv==1.2.5
-psycopg==3.3.7
+psycopg==3.3.11
 psycopg-binary==3.3.7
 PyYAML==6.0.5
 requests==2.30.0
